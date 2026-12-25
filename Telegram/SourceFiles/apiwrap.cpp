@@ -119,6 +119,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/protection_manager.h"
 #include "ayu/ayu_worker.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/utils/telegram_helpers.h"
@@ -614,6 +615,11 @@ void ApiWrap::sendMessageFail(
 		FullMsgId itemId) {
 	const auto show = ShowForPeer(peer);
 	const auto paidStarsPrefix = u"ALLOW_PAYMENT_REQUIRED_"_q;
+	if (error == u"PEER_FLOOD"_q) {
+		Ayu::AccountHealth::ProtectionManager::Instance().onPeerFloodDetected(
+			session().userId().bare,
+			session().tryResolveWindow());
+	}
 	if (show && error == u"PEER_FLOOD"_q) {
 		show->showBox(
 			Ui::MakeInformBox(

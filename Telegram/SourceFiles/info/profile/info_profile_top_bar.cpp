@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_statistics.h"
 #include "api/api_user_privacy.h"
 #include "apiwrap.h"
+#include "ayu/features/intelligence/contact_self_name.h"
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
 #include "base/timer.h"
@@ -445,7 +446,14 @@ TopBar::TopBar(
 			? 0
 			: st::infoProfileTopBarActionButtonsHeight);
 }())
-, _title(this, nameValue(), _st.title)
+, _title(this, rpl::combine(
+		nameValue(),
+		_selfNameOverride.value()
+	) | rpl::map([=](QString base, std::optional<QString> ov) {
+		const auto shown = (ov && !ov->isEmpty()) ? *ov : base;
+		_displayedTitleText = shown;
+		return shown;
+	}), _st.title)
 , _starsRating((_peer->isUser() && !_savedMessages)
 	? std::make_unique<Ui::StarsRating>(
 		this,
@@ -540,6 +548,12 @@ TopBar::TopBar(
 
 	_title->setContextCopyText(tr::lng_profile_copy_fullname(tr::now));
 	_title->setSelectable(true);
+	Ayu::Intelligence::ContactSelfNameController::Instance().attachToProfileTitle(
+		_title.data(),
+		_peer,
+		controller,
+		[=] { return _displayedTitleText; },
+		[=](std::optional<QString> ov) { _selfNameOverride = std::move(ov); });
 
 	auto badgeUpdates = rpl::producer<rpl::empty_value>();
 	if (_badge) {

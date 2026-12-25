@@ -350,6 +350,18 @@ void initialize() {
 	}
 
 	try {
+		storage.on_open = [](sqlite3 *db) {
+			if (db) {
+				sqlite3_exec(
+					db,
+					"PRAGMA cache_size=-16000;"
+					"PRAGMA temp_store=MEMORY;"
+					"PRAGMA mmap_size=67108864;",
+					nullptr,
+					nullptr,
+					nullptr);
+			}
+		};
 		storage.open_forever();
 	} catch (const std::exception &ex) {
 		LOG(("Failed to keep database open: %1").arg(ex.what()));

@@ -7,10 +7,14 @@
 #include "ayu/ayu_infra.h"
 
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
 #include "ayu/features/account_health/spambot_checker.h"
+#include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "ayu/features/translator/ayu_translator.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/ui/ayu_logo.h"
 #include "ayu/utils/rc_manager.h"
 #include "ayu/ayu_lang.h"
@@ -50,9 +54,13 @@ void InitUiSettings() {
 
 void InitDatabase() {
 	AyuDatabase::initialize();
+	Ayu::UnifiedSettings::Store::Instance().initialize();
 	Ayu::UnifiedHub::Manager::Instance().initialize();
 	Ayu::AccountHealth::SpamBotChecker::Instance().initialize();
+	Ayu::AccountHealth::ProtectionManager::Instance().initialize();
+	Ayu::AccountHealth::SpamBotAppealManager::Instance().initialize();
 	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance().initialize();
+	Ayu::ActivityLog::ContactsActivityTracker::Instance().initialize();
 }
 
 void InitWorker() {

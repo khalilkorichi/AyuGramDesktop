@@ -282,13 +282,41 @@ set(ayugram_files
         ayu/features/filters/filters_cache_controller.h
         ayu/features/filters/filters_utils.cpp
         ayu/features/filters/filters_utils.h
+        ayu/features/account_health/cold_dm_guard_core.h
+        ayu/features/account_health/protection_manager.cpp
+        ayu/features/account_health/protection_manager.h
+        ayu/features/account_health/spambot_appeal_core.h
+        ayu/features/account_health/spambot_appeal_manager.cpp
+        ayu/features/account_health/spambot_appeal_manager.h
         ayu/features/account_health/spambot_checker.cpp
         ayu/features/account_health/spambot_checker.h
+        ayu/features/activity_log/activity_log_core.h
+        ayu/features/activity_log/activity_log_store.cpp
+        ayu/features/activity_log/activity_log_store.h
+        ayu/features/activity_log/activity_timeline_box.cpp
+        ayu/features/activity_log/activity_timeline_box.h
+        ayu/features/activity_log/contacts_activity_tracker.cpp
+        ayu/features/activity_log/contacts_activity_tracker.h
         ayu/features/common_chats_typing/common_chats_typing_core.h
         ayu/features/common_chats_typing/common_chats_typing_tracker.cpp
         ayu/features/common_chats_typing/common_chats_typing_tracker.h
+        ayu/features/intelligence/advanced_search_box.cpp
+        ayu/features/intelligence/advanced_search_box.h
+        ayu/features/intelligence/channel_inspector.cpp
+        ayu/features/intelligence/channel_inspector.h
+        ayu/features/intelligence/channel_inspector_core.h
+        ayu/features/intelligence/contact_self_name.cpp
+        ayu/features/intelligence/contact_self_name.h
+        ayu/features/intelligence/multi_query_search_core.h
+        ayu/features/intelligence/online_members_core.h
+        ayu/features/intelligence/round_video_detector.cpp
+        ayu/features/intelligence/round_video_detector.h
+        ayu/features/intelligence/round_video_detector_core.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
+        ayu/features/unified_settings/unified_feature_settings.cpp
+        ayu/features/unified_settings/unified_feature_settings.h
+        ayu/features/unified_settings/unified_i18n.h
         ayu/features/bulk_send/bulk_send_manager.cpp
         ayu/features/bulk_send/bulk_send_manager.h
         ayu/ui/unified_hub/unified_dialogs_widget.cpp

@@ -46,9 +46,10 @@ public:
 		not_null<Main::Session*> session,
 		not_null<UserData*> user);
 
-	void onSendAction(
-		not_null<History*> history,
-		not_null<UserData*> user,
+	void onRawGroupSendAction(
+		not_null<Main::Session*> session,
+		PeerId groupPeerId,
+		PeerId fromId,
 		const MTPSendMessageAction &action);
 
 	void onActionCleared(

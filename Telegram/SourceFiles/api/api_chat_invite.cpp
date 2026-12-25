@@ -9,6 +9,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_credits.h"
 #include "apiwrap.h"
+#include "ayu/features/intelligence/channel_inspector.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "boxes/premium_limits_box.h"
 #include "core/application.h"
 #include "data/components/credits.h"
@@ -438,11 +441,44 @@ void ConfirmInviteBox(
 		not_null<Main::Session*> session,
 		const MTPDchatInvite *invitePtr,
 		ChannelData *invitePeekChannel,
-		Fn<void()> submit) {
+		Fn<void()> submit,
+		Fn<void()> openInspector = nullptr) {
 	auto invite = ParseInvite(session, *invitePtr);
 	const auto isChannel = invite.isChannel && !invite.isMegagroup;
 	const auto requestApprove = invite.isRequestNeeded;
 	const auto count = invite.participantsCount;
+
+	QString inspectorCardText;
+	if (Ayu::UnifiedSettings::Store::Instance().isChannelInspectorEnabledFast()) {
+		Ayu::Intelligence::InvitePreviewFacts facts;
+		facts.title = invite.title;
+		facts.about = invite.about;
+		facts.participantsCount = invite.participantsCount;
+		facts.isPublic = invite.isPublic;
+		facts.isChannel = invite.isChannel;
+		facts.isMegagroup = invite.isMegagroup;
+		facts.isBroadcast = invite.isBroadcast;
+		facts.isRequestNeeded = invite.isRequestNeeded;
+		facts.isVerified = invite.isVerified;
+		facts.isScam = invite.isScam;
+		facts.isFake = invite.isFake;
+		invitePtr->vphoto().match([&](const MTPDphoto &p) {
+			facts.photoId = p.vid().v;
+			facts.photoDate = p.vdate().v;
+			facts.dcId = p.vdc_id().v;
+		}, [&](const auto &) {
+		});
+		if (const auto sub = invitePtr->vsubscription_pricing()) {
+			const auto &sp = sub->c_starsSubscriptionPricing();
+			facts.subscriptionStars = int(sp.vamount().v);
+			facts.subscriptionPeriodDays = sp.vperiod().v / 86400;
+		}
+		for (const auto &p : invite.participants) {
+			facts.visibleParticipants.push_back(p.user.get());
+		}
+		inspectorCardText = Ayu::Intelligence::ChannelInspector::Instance()
+			.buildInviteSummaryText(facts);
+	}
 
 	struct State {
 		std::shared_ptr<Data::PhotoMedia> photoMedia;
@@ -626,6 +662,23 @@ void ConfirmInviteBox(
 		content->add(std::move(strip), style::margins());
 	}
 
+	if (!inspectorCardText.isEmpty()) {
+		Ui::AddSkip(content, st::boxPadding.bottom() / 2);
+		const auto card = box->addRow(
+			object_ptr<Ui::FlatLabel>(
+				box,
+				inspectorCardText,
+				st::confirmInviteStatus),
+			st::confirmInviteAboutPadding,
+			style::al_top);
+		card->setSelectable(true);
+	}
+
+	if (openInspector && Ayu::UnifiedSettings::Store::Instance().isChannelInspectorEnabledFast()) {
+		box->addLeftButton(
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Inspect"_q, u"فحص"_q)),
+			openInspector);
+	}
 	box->addButton((requestApprove
 		? tr::lng_group_request_to_join()
 		: isChannel
@@ -712,7 +765,13 @@ void CheckChatInvite(
 					session,
 					&data,
 					invitePeekChannel,
-					[=] { SubmitChatInvite(weak, session, hash, isGroup); }));
+					[=] { SubmitChatInvite(weak, session, hash, isGroup); },
+					[=] {
+						if (const auto s = weak.get()) {
+							Ayu::Intelligence::ChannelInspector::Instance()
+								.showInviteInspectorBox(s, hash);
+						}
+					}));
 			if (invitePeekChannel) {
 				box->boxClosing(
 				) | rpl::filter([=] {

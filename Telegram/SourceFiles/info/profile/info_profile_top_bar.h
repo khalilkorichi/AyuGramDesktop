@@ -299,6 +299,8 @@ private:
 	std::vector<std::unique_ptr<Ui::GlareTooltip>> _badgeOldTooltips;
 	uint64 _badgeCollectibleId = 0;
 
+	rpl::variable<std::optional<QString>> _selfNameOverride;
+	QString _displayedTitleText;
 	object_ptr<Ui::MarqueeLabel> _title;
 	std::unique_ptr<Ui::StarsRating> _starsRating;
 	std::unique_ptr<Ui::AnimatedString> _tabSubtitle;

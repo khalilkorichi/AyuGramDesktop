@@ -43,6 +43,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history.h"
 #include "apiwrap.h"
 #include "api/api_feed_events.h"
+#include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/intelligence/contact_self_name.h"
 #include "api/api_news_interests.h"
 #include "api/api_read_metrics.h"
 #include "api/api_stories.h"
@@ -300,6 +302,8 @@ Application::~Application() {
 
 	_private->proxyRotation = nullptr;
 	_domain->finish();
+	Ayu::ActivityLog::ContactsActivityTracker::Instance().shutdown();
+	Ayu::Intelligence::ContactSelfNameController::Instance().shutdown();
 	MTP::WebProxy::Transport::Shutdown();
 
 	Local::finish();

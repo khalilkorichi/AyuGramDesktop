@@ -380,25 +380,36 @@ void CommonChatsTypingTracker::fetchPage(
 	}
 }
 
-void CommonChatsTypingTracker::onSendAction(
-		not_null<History*> history,
-		not_null<UserData*> user,
+void CommonChatsTypingTracker::onRawGroupSendAction(
+		not_null<Main::Session*> session,
+		PeerId groupPeerId,
+		PeerId fromId,
 		const MTPSendMessageAction &action) {
-	// Zero-overhead fast path when disabled or for non-group chats / self / bots.
+	// Zero-overhead fast path when disabled or non-group/non-user/self.
 	if (!IsFeatureEnabled()
-		|| (!history->peer->isChat() && !history->peer->isMegagroup())) {
+		|| (!peerIsChat(groupPeerId) && !peerIsChannel(groupPeerId))
+		|| !peerIsUser(fromId)
+		|| (fromId == session->userPeerId())) {
 		return;
 	}
-	if (!IsEligibleTarget(EligibilityFor(user)) || FiltersController::isBlocked(user)) {
-		return;
+	if (const auto groupPeer = session->data().peerLoaded(groupPeerId)) {
+		if (groupPeer->isBroadcast()) {
+			return;
+		}
+	}
+	const auto actorUserId = peerToUser(fromId).bare;
+	if (const auto user = session->data().userLoaded(peerToUser(fromId))) {
+		if (!IsEligibleTarget(EligibilityFor(user))
+			|| FiltersController::isBlocked(user)) {
+			return;
+		}
 	}
 
-	const auto accountId = history->session().userId().bare;
-	const auto groupPeerId = history->peer->id.value;
-	const auto actorUserId = peerToUser(user->id).bare;
+	const auto accountId = session->userId().bare;
+	const auto rawGroupPeerId = groupPeerId.value;
 
 	if (action.type() == mtpc_sendMessageCancelAction) {
-		if (_core.cancelGroupAction(accountId, groupPeerId, actorUserId)) {
+		if (_core.cancelGroupAction(accountId, rawGroupPeerId, actorUserId)) {
 			_updates.fire(ActivityUpdate{
 				.accountUserId = accountId,
 				.targetUserId = actorUserId,
@@ -445,7 +456,7 @@ void CommonChatsTypingTracker::onSendAction(
 
 	const auto affectsKnownCommonChat = _core.recordGroupAction(
 		accountId,
-		groupPeerId,
+		rawGroupPeerId,
 		actorUserId,
 		*mapped,
 		static_cast<int64_t>(crl::now()),

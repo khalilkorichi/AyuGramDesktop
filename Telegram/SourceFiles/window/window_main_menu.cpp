@@ -88,7 +88,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/activity_log/activity_timeline_box.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
+#include "ayu/features/intelligence/advanced_search_box.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "ayu/ui/settings/settings_main.h"
@@ -1037,6 +1040,33 @@ void MainMenu::setupMenu() {
 			{ &st::menuIconAddToFolder }
 		)->setClickedCallback([=] {
 			Ayu::BulkSend::ShowBulkSendProgressBox(controller);
+		});
+
+		addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(
+				u"Search+ (Multi-Query & ID)"_q,
+				u"البحث المتقدم (Search+)"_q)),
+			{ &st::menuIconSearch }
+		)->setClickedCallback([=] {
+			Ayu::Intelligence::ShowSearchPlusBox(controller, nullptr);
+		});
+
+		addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(
+				u"Contacts Activity Log"_q,
+				u"سجل نشاط جهات الاتصال"_q)),
+			{ &st::menuIconStats }
+		)->setClickedCallback([=] {
+			Ayu::ActivityLog::ShowActivityTimelineBox(controller, 0);
+		});
+
+		addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(
+				u"Unified Tools Settings"_q,
+				u"إعدادات أدوات الذكاء والحماية"_q)),
+			{ &st::menuIconManage }
+		)->setClickedCallback([=] {
+			Ayu::ActivityLog::ShowUnifiedToolsSettingsBox(controller);
 		});
 	}
 }

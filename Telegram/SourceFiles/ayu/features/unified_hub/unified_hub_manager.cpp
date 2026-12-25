@@ -74,7 +74,9 @@ void Manager::initialize() {
 	}
 
 	refreshUnreadCount();
-	_refreshTimer.callEach(kUnreadRefreshInterval);
+	if (!_entries.empty()) {
+		_refreshTimer.callEach(kUnreadRefreshInterval);
+	}
 }
 
 bool Manager::contains(ID userId, PeerId peerId) const {
@@ -106,6 +108,9 @@ void Manager::addChat(ID userId, PeerId peerId, int customColor) {
 	_entries.push_back(entry);
 	AyuDatabase::addUnifiedChat(entry);
 	refreshUnreadCount();
+	if (!_refreshTimer.isActive()) {
+		_refreshTimer.callEach(kUnreadRefreshInterval);
+	}
 	_changes.fire({});
 }
 
@@ -122,6 +127,9 @@ void Manager::removeChat(ID userId, PeerId peerId) {
 	AyuDatabase::removeUnifiedChat(userId, rawPeer);
 	persistOrder();
 	refreshUnreadCount();
+	if (_entries.empty()) {
+		_refreshTimer.cancel();
+	}
 	_changes.fire({});
 }
 

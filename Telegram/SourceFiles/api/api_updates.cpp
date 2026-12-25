@@ -82,6 +82,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "ayu/ayu_worker.h"
 
 
@@ -1191,6 +1193,10 @@ void Updates::handleSendActionUpdate(
 		MsgId rootId,
 		PeerId fromId,
 		const MTPSendMessageAction &action) {
+	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+		.onRawGroupSendAction(&session(), peerId, fromId, action);
+	Ayu::ActivityLog::ContactsActivityTracker::Instance()
+		.onRawSendAction(&session(), peerId, fromId, action);
 	const auto history = session().data().historyLoaded(peerId);
 	if (!history) {
 		return;

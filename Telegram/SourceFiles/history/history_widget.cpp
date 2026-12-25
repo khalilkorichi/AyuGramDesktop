@@ -233,8 +233,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/protection_manager.h"
 #include "ayu/features/filters/filters_cache_controller.h"
 #include "ayu/features/forward/ayu_forward.h"
+#include "ayu/features/intelligence/channel_inspector.h"
 #include "ayu/features/message_shot/message_shot.h"
 #include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "ayu/utils/telegram_helpers.h"
@@ -6168,6 +6170,19 @@ void HistoryWidget::sendVoice(const VoiceToSend &data) {
 	if (!canWriteMessage() || data.bytes.isEmpty() || !_history) {
 		return;
 	}
+	const auto weak = base::make_weak(this);
+	const auto expectedPeerId = _history->peer->id;
+	if (!Ayu::AccountHealth::ProtectionManager::Instance().checkAndConfirmSend(
+			controller(),
+			_history,
+			[=] {
+				if (const auto strong = weak.get();
+					strong && strong->_history && strong->_history->peer->id == expectedPeerId) {
+					strong->sendVoice(data);
+				}
+			})) {
+		return;
+	}
 
 	const auto withPaymentApproved = [=](int approved) {
 		if (data.outdated && data.outdated()) {
@@ -6356,6 +6371,37 @@ void HistoryWidget::sendTextWithTags(
 		Api::SendOptions options,
 		Fn<void()> done,
 		bool fromField) {
+	if (_history
+		&& Ayu::Intelligence::ChannelInspector::Instance().tryHandleChatCommand(
+			controller(),
+			_history,
+			textWithTags.text)) {
+		clearFieldText();
+		if (done) {
+			done();
+		}
+		return;
+	}
+	if (_history) {
+		const auto weak = base::make_weak(this);
+		const auto expectedPeerId = _history->peer->id;
+		if (!Ayu::AccountHealth::ProtectionManager::Instance().checkAndConfirmSend(
+				controller(),
+				_history,
+				[=] {
+					if (const auto strong = weak.get();
+						strong && strong->_history && strong->_history->peer->id == expectedPeerId) {
+						strong->sendTextWithTags(
+							textWithTags,
+							useWebPageDraft,
+							options,
+							done,
+							fromField);
+					}
+				})) {
+			return;
+		}
+	}
 	if (!options.scheduled) {
 		_cornerButtons.clearReplyReturns();
 	}
@@ -8495,6 +8541,21 @@ void HistoryWidget::sendingFilesConfirmed(
 		Api::SendOptions options) {
 	if (!_peer || showSendingFilesError(*bundle)) {
 		return;
+	}
+	if (_history) {
+		const auto weak = base::make_weak(this);
+		const auto expectedPeerId = _history->peer->id;
+		if (!Ayu::AccountHealth::ProtectionManager::Instance().checkAndConfirmSend(
+				controller(),
+				_history,
+				[=] {
+					if (const auto strong = weak.get();
+						strong && strong->_history && strong->_history->peer->id == expectedPeerId) {
+						strong->sendingFilesConfirmed(bundle, options);
+					}
+				})) {
+			return;
+		}
 	}
 	const auto ephemeralReply = session().ephemeralMessages()
 		.isEphemeralBotReply(replyTo().messageId);

@@ -9,10 +9,16 @@
 #include "api/api_sending.h"
 #include "apiwrap.h"
 #include "ayu/data/messages_storage.h"
+#include "ayu/features/activity_log/activity_timeline_box.h"
 #include "ayu/features/filters/filters_controller.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/features/forward/ayu_forward_rich.h"
+#include "ayu/features/intelligence/advanced_search_box.h"
+#include "ayu/features/intelligence/channel_inspector.h"
+#include "ayu/features/intelligence/round_video_detector.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "ayu/ui/context_menu/menu_item_subtext.h"
 #include "ayu/ui/message_history/history_section.h"
@@ -311,6 +317,41 @@ void AddAyuGramActions(
 					peerId);
 			},
 			&st::menuIconEdit);
+
+		addCallback(
+			Ayu::UnifiedI18n::Tr(
+				u"Search+ & Online Filter"_q,
+				u"البحث المتقدم وفلتر الأونلاين"_q),
+			[=] {
+				const auto history = peerData->owner().history(peerData);
+				Ayu::Intelligence::ShowSearchPlusBox(sessionController, history);
+			},
+			&st::menuIconSearch);
+
+		if (peerData->isChat() || peerData->isChannel()) {
+			addCallback(
+				Ayu::UnifiedI18n::Tr(
+					u"Channel Inspector"_q,
+					u"محقّق القناة / المجموعة"_q),
+				[=] {
+					Ayu::Intelligence::ChannelInspector::Instance()
+						.showFullInspectorBox(sessionController, peerData);
+				},
+				&st::menuIconStats);
+		} else if (const auto user = peerData->asUser();
+			user && !user->isSelf() && !user->isBot()) {
+			const auto targetUid = peerToUser(user->id).bare;
+			addCallback(
+				Ayu::UnifiedI18n::Tr(
+					u"Contact Activity Timeline"_q,
+					u"سجل نشاط جهة الاتصال"_q),
+				[=] {
+					Ayu::ActivityLog::ShowActivityTimelineBox(
+						sessionController,
+						targetUid);
+				},
+				&st::menuIconStats);
+		}
 	}
 
 	const auto &settings = AyuSettings::getInstance();
@@ -817,6 +858,35 @@ void AddMessageDetailsAction(
 
 			if (media && hasAnyMediaField) {
 				menu2->addSeparator();
+
+				if (const auto doc = media->document();
+					doc
+					&& doc->isVideoMessage()
+					&& Ayu::UnifiedSettings::Store::Instance().isRoundVideoDetectorEnabledFast()
+					&& Ayu::UnifiedSettings::Store::Instance().intelligence().roundVideoShowTechnicalDetails) {
+					// Fast O(1) zero-I/O badge in menu construction; deep MP4 scan runs only on click.
+					const auto badge = Ayu::Intelligence::RoundVideoDetector::Instance()
+						.fastBadgeForItem(item);
+					const auto itemId = item->fullId();
+					const auto weakSession = base::make_weak(&item->history()->session());
+					menu2->addAction(Ui::ContextActionWithSubText(
+						menu2->menu(),
+						st::menuIconInfo,
+						Ayu::UnifiedI18n::Tr(
+							u"Round Video Client"_q,
+							u"جهاز الفيديو الدائري"_q),
+						badge.isEmpty() ? u"Unknown (Click to inspect)"_q : badge,
+						[=] {
+							const auto s = weakSession.get();
+							if (!s) return;
+							const auto msg = s->data().message(itemId);
+							const auto win = s->tryResolveWindow();
+							if (msg && win) {
+								Ayu::Intelligence::RoundVideoDetector::Instance()
+									.showDetailsBox(win, msg);
+							}
+						}));
+				}
 
 				if (!mediaSize.isEmpty()) {
 					menu2->addAction(Ui::ContextActionWithSubText(

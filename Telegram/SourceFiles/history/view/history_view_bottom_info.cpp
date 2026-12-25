@@ -39,6 +39,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/intelligence/round_video_detector.h"
 #include "ayu/features/message_shot/message_shot.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "styles/style_ayu_icons.h"
@@ -568,12 +569,15 @@ void BottomInfo::layoutDateText() {
 			? filterZalgo(_data.author)
 			: _data.author;
 		const auto prefix = !author.isEmpty() ? u", "_q : QString();
-		const auto date = editedPrimary
+		const auto baseDate = editedPrimary
 			? FormatEditedDate(_data.date, _data.editedDate)
 			: edited + ((_data.flags
 				& (Data::Flag::ForwardedDate | Data::Flag::FullDate))
 			? Ui::FormatDateTimeSavedFrom(_data.date)
 			: formatMessageTime(_data.date.time()));
+		const auto date = _data.roundClientTag.isEmpty()
+			? baseDate
+			: (baseDate + u" · "_q + _data.roundClientTag);
 		const auto afterAuthor = prefix + date;
 		const auto afterAuthorWidth = st::msgDateFont->width(afterAuthor);
 		const auto authorWidth = st::msgDateFont->width(author);
@@ -658,12 +662,15 @@ void BottomInfo::layoutDateText() {
 			? (editedIcon ? u" "_q : u", "_q)
 			: QString();
 
-		const auto dateStr = editedPrimary
+		const auto baseDateStr = editedPrimary
 			? FormatEditedDate(_data.date, _data.editedDate)
 			: (_data.flags
 				& (Data::Flag::ForwardedDate | Data::Flag::FullDate))
 			? Ui::FormatDateTimeSavedFrom(_data.date)
 			: formatMessageTime(_data.date.time());
+		const auto dateStr = _data.roundClientTag.isEmpty()
+			? baseDateStr
+			: (baseDateStr + u" · "_q + _data.roundClientTag);
 
 		const auto date = tr::marked().append(edited).append(dateStr);
 
@@ -852,6 +859,8 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
 
 	auto result = BottomInfo::Data();
 	result.date = message->dateTime();
+	result.roundClientTag = Ayu::Intelligence::RoundVideoDetector::Instance()
+		.fastBadgeForItem(item);
 	result.effectId = item->effectId();
 	if (message->hasOutLayout()) {
 		result.flags |= Flag::OutLayout;

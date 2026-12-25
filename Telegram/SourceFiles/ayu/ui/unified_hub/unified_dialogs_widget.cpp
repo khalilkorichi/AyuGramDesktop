@@ -8,12 +8,14 @@
 
 #include "ayu/ayu_settings.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "base/unique_qptr.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "lang/lang_keys.h"
@@ -195,6 +197,16 @@ public:
 			.unread = manager.totalUnreadCount(),
 		});
 
+		if (Ayu::UnifiedSettings::Store::Instance().intelligence().onlineFilterEnabled) {
+			_pills.push_back(Pill{
+				.userId = 0,
+				.category = u"__online__"_q,
+				.label = u"Online"_q,
+				.accent = QColor(0x22, 0xC5, 0x5E),
+				.unread = 0,
+			});
+		}
+
 		std::vector<ID> seen;
 		for (const auto &entry : entries) {
 			if (std::find(seen.begin(), seen.end(), entry.userId) == seen.end()) {
@@ -223,7 +235,12 @@ public:
 			_selectedUserId = 0;
 			_selectionChanged.fire({});
 		}
-		if (!_selectedCategory.isEmpty()) {
+		const auto onlineAllowed = Ayu::UnifiedSettings::Store::Instance().intelligence().onlineFilterEnabled;
+		if (_selectedCategory == u"__online__"_q && !onlineAllowed) {
+			_selectedCategory.clear();
+			_selectionChanged.fire({});
+		}
+		if (!_selectedCategory.isEmpty() && _selectedCategory != u"__online__"_q) {
 			const auto cats = manager.allCategories();
 			if (std::find(cats.begin(), cats.end(), _selectedCategory) == cats.end()) {
 				_selectedCategory.clear();
@@ -432,10 +449,22 @@ public:
 			}
 			const auto peerId = PeerIdFromRaw(entry.peerId);
 			const auto meta = manager.chatMeta(entry.userId, peerId);
-			if (!_filterCategory.isEmpty() && meta.category != _filterCategory) {
+			const auto onlineFilter = (_filterCategory == u"__online__"_q);
+			if (!_filterCategory.isEmpty() && !onlineFilter && meta.category != _filterCategory) {
 				continue;
 			}
 			const auto peer = manager.resolvePeer(entry.userId, peerId);
+			if (onlineFilter) {
+				const auto u = peer ? peer->asUser() : nullptr;
+				const auto nowSec = base::unixtime::now();
+				if (!u
+					|| u->isBot()
+					|| u->isSelf()
+					|| u->lastseen().isHidden()
+					|| !u->lastseen().isOnline(nowSec)) {
+					continue;
+				}
+			}
 			const auto history = manager.resolveHistory(entry.userId, peerId);
 			const auto accountName = manager.accountDisplayName(entry.userId);
 			const auto title = peer
@@ -895,6 +924,12 @@ SectionWidget::SectionWidget(
 			_accountFilter->selectedUserId(),
 			_accountFilter->selectedCategory(),
 			_search->getLastText());
+		updateControlsGeometry();
+	}, lifetime());
+
+	Ayu::UnifiedSettings::Store::Instance().changes(
+	) | rpl::on_next([=] {
+		refreshAll();
 		updateControlsGeometry();
 	}, lifetime());
 

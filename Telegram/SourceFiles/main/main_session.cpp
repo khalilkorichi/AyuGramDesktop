@@ -65,7 +65,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "wallet/wallet_panel.h"
 
 // AyuGram includes
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
+#include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
+#include "ayu/features/intelligence/channel_inspector.h"
+#include "ayu/features/intelligence/round_video_detector.h"
 #include "wallet/wallet_session.h"
 #include "window/window_controller.h"
 #include "window/window_lock_widgets.h"
@@ -329,6 +334,8 @@ Session::Session(
 	}, _lifetime);
 
 	InitializeBlockedPeers(this);
+	Ayu::AccountHealth::ProtectionManager::Instance().syncConfigFromSettings(_userId.bare);
+	Ayu::ActivityLog::ContactsActivityTracker::Instance().attachSession(this);
 }
 
 void Session::appConfigRefreshed() {
@@ -385,6 +392,16 @@ void Session::finishLogout() {
 Session::~Session() {
 	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
 		.clearSession(_userId.bare);
+	Ayu::AccountHealth::ProtectionManager::Instance()
+		.clearSession(_userId.bare);
+	Ayu::AccountHealth::SpamBotAppealManager::Instance()
+		.clearSession(_userId.bare);
+	Ayu::Intelligence::ChannelInspector::Instance()
+		.clearSession(_userId.bare);
+	Ayu::Intelligence::RoundVideoDetector::Instance()
+		.clearSession(_userId.bare);
+	Ayu::ActivityLog::ContactsActivityTracker::Instance()
+		.detachSession(_userId.bare);
 	Wallet::CloseWallet(this);
 	unlockTerms();
 	data().clear();

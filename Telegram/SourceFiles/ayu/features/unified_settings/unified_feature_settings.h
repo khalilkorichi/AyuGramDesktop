@@ -1,0 +1,120 @@
+// This is the source code of AyuGram for Desktop.
+//
+// We do not and cannot prevent the use of our code,
+// but be respectful and credit the original author.
+//
+// Copyright @Radolyn, 2026
+#pragma once
+
+#include <QtCore/QString>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace Ayu::UnifiedSettings {
+
+struct AccountProtectionSettings {
+	bool coldDmGuardEnabled = true;
+	bool autoFreezeOnPeerFlood = true;
+	int coldDmCooldownSec = 45;
+	int coldDmDailyWarnThreshold = 20;
+	int autoFreezeMinutes = 20;
+	int64_t bypassUntilUnixSec = 0; // >now => timed pause; -1 => permanently bypassed
+	int64_t lastAppealSubmittedUnixMs = 0; // persisted 24h appeal cooldown lock
+	bool sessionBypass = false;     // in-memory only, resets on app restart
+};
+
+enum class ActivityScope : int {
+	AllContacts = 0,
+	WatchlistOnly = 1,
+};
+
+struct ActivityLogSettings {
+	bool enabled = true;
+	ActivityScope scope = ActivityScope::AllContacts;
+	bool trackOnlineOffline = true;
+	bool trackTyping = true;
+	bool trackProfileChanges = true;
+	bool trackGroupActivity = true;
+	int retentionDays = 14; // 7 / 14 / 30
+	int maxRows = 50000;
+	std::unordered_set<uint64_t> watchlistUsers;
+	std::unordered_set<uint64_t> excludedUsers;
+	std::unordered_set<uint64_t> excludedAccounts;
+};
+
+struct IntelligenceSettings {
+	bool searchPlusEnabled = true;
+	QString multiQueryDelimiter = u"|"_q;
+	bool onlineFilterEnabled = true;
+	bool channelInspectorEnabled = true;
+	bool contactSelfNameEnabled = true;
+	bool contactSelfNameLocalMode = false;
+	bool roundVideoClientDetectorEnabled = true;
+	bool roundVideoShowTechnicalDetails = true;
+};
+
+class Store final {
+public:
+	static Store &Instance();
+
+	void initialize();
+	void save();
+
+	// Fast lock-free hot-path flags (Zero Overhead when disabled)
+	[[nodiscard]] bool isActivityLogEnabledFast() const noexcept {
+		return _activityLogEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isSearchPlusEnabledFast() const noexcept {
+		return _searchPlusEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isChannelInspectorEnabledFast() const noexcept {
+		return _channelInspectorEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isContactSelfNameEnabledFast() const noexcept {
+		return _contactSelfNameEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isRoundVideoDetectorEnabledFast() const noexcept {
+		return _roundVideoDetectorEnabledFast.load(std::memory_order_relaxed);
+	}
+
+	// Suite A — per-account protection settings
+	[[nodiscard]] AccountProtectionSettings protectionFor(uint64_t accountId) const;
+	void setProtectionFor(uint64_t accountId, const AccountProtectionSettings &cfg);
+
+	// Suite B — Intelligence settings
+	[[nodiscard]] IntelligenceSettings intelligence() const;
+	void setIntelligence(const IntelligenceSettings &cfg);
+
+	// Suite C — Unified Contacts Activity Log settings
+	[[nodiscard]] ActivityLogSettings activityLog() const;
+	void setActivityLog(const ActivityLogSettings &cfg);
+
+	[[nodiscard]] rpl::producer<> changes() const {
+		return _changes.events();
+	}
+
+private:
+	Store() = default;
+
+	void loadFromDisk();
+	void syncFastAtomicsLocked();
+
+	mutable std::mutex _mutex;
+	bool _initialized = false;
+	std::unordered_map<uint64_t, AccountProtectionSettings> _protection;
+	IntelligenceSettings _intelligence;
+	ActivityLogSettings _activityLog;
+
+	std::atomic<bool> _activityLogEnabledFast{ true };
+	std::atomic<bool> _searchPlusEnabledFast{ true };
+	std::atomic<bool> _channelInspectorEnabledFast{ true };
+	std::atomic<bool> _contactSelfNameEnabledFast{ true };
+	std::atomic<bool> _roundVideoDetectorEnabledFast{ true };
+
+	rpl::event_stream<> _changes;
+};
+
+} // namespace Ayu::UnifiedSettings

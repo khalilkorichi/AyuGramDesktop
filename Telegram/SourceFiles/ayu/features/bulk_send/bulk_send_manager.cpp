@@ -9,6 +9,7 @@
 #include "api/api_common.h"
 #include "apiwrap.h"
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/protection_manager.h"
 #include "base/random.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -474,6 +475,17 @@ void Manager::processNext() {
 		return;
 	}
 
+	// Enforce active PEER_FLOOD Auto-Freeze on Bulk DM sends too!
+	const auto freezeDecision = Ayu::AccountHealth::ProtectionManager::Instance()
+		.evaluateForTarget(_accountUserId, session->data().history(user));
+	if (freezeDecision.kind == Ayu::AccountHealth::GuardDecisionKind::BlockFrozen) {
+		_state = JobState::Paused;
+		_lastStatus = u"Paused: PEER_FLOOD Auto-Freeze active (%1s remaining)."_q
+			.arg(freezeDecision.remainingSec);
+		publishStatus();
+		return;
+	}
+
 	_inFlight = true;
 	_lastStatus = u"Sending to %1..."_q.arg(rec.displayName);
 	for (auto &item : _campaignItems) {
@@ -551,6 +563,9 @@ void Manager::processNext() {
 		if (type == u"PEER_FLOOD"_q) {
 			_peerFloodHit = true;
 			_peerFloodAccounts.insert(accountId);
+			const auto s = FindSession(accountId);
+			Ayu::AccountHealth::ProtectionManager::Instance()
+				.onPeerFloodDetected(accountId, s ? s->tryResolveWindow() : nullptr);
 			_state = JobState::Paused;
 			_lastStatus = u"PEER_FLOOD detected! Paused safely to protect your account."_q;
 			recordOutcome(accountId, rec, u"failed"_q, u"PEER_FLOOD (Paused)"_q, true);

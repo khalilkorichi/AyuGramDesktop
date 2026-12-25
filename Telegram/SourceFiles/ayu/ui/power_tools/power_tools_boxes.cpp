@@ -8,9 +8,13 @@
 
 #include "ayu/ayu_settings.h"
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
 #include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_peer.h"
@@ -111,7 +115,6 @@ struct AccountTelemetry {
 		not_null<Main::Session*> session) {
 	const auto uid = session->userId().bare;
 	const auto id = static_cast<ID>(uid);
-	const auto since24h = base::unixtime::now() - 86400;
 	auto &hub = Ayu::UnifiedHub::Manager::Instance();
 	auto &bulk = Ayu::BulkSend::Manager::Instance();
 
@@ -151,8 +154,10 @@ struct AccountTelemetry {
 	}
 	t.privateUnread = privateUnread;
 	t.totalUnread = totalUnread;
-	t.bulkSentToday = AyuDatabase::countBulkSentSince(id, since24h);
-	t.peerFlood = bulk.hadPeerFlood(uid);
+	t.bulkSentToday = Ayu::AccountHealth::ProtectionManager::Instance()
+		.coldDmsLast24h(uid);
+	t.peerFlood = bulk.hadPeerFlood(uid)
+		|| Ayu::AccountHealth::ProtectionManager::Instance().hasPeerFloodFlag(uid);
 	t.health = SpamBotChecker::Instance().healthFor(uid);
 	return t;
 }
@@ -715,15 +720,234 @@ void ShowSingleAccountHealthBox(
 				QMargins(16, 4, 16, 12));
 			replyLabel->setSelectable(true);
 
-			const auto metricsText = u"Mode: %1\nPrivate Unread: %2   |   Total Unread: %3\nBulk DMs Sent (Last 24h): %4\nLocal PEER_FLOOD Flag: %5"_q
+			const auto &prot = Ayu::AccountHealth::ProtectionManager::Instance();
+			const auto &appealMgr = Ayu::AccountHealth::SpamBotAppealManager::Instance();
+			const auto protBadge = prot.modeBadgeText(userId);
+			const auto protCfg = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+			const auto appealSnap = appealMgr.snapshotFor(userId);
+
+			const auto metricsText = u"Status Mode: %1   |   Protection: %2\nPrivate Unread: %3   |   Total Unread: %4\nBulk / Cold DMs Sent (Last 24h): %5 (warn: %6)\nLocal PEER_FLOOD Flag: %7"_q
 				.arg(info.modeLabel)
+				.arg(protBadge)
 				.arg(Lang::FormatCountToShort(info.privateUnread).string)
 				.arg(Lang::FormatCountToShort(info.totalUnread).string)
 				.arg(info.bulkSentToday)
+				.arg(protCfg.coldDmDailyWarnThreshold)
 				.arg(info.peerFlood ? u"Detected (Caution)"_q : u"None"_q);
 			content->add(
 				object_ptr<Ui::FlatLabel>(content, metricsText, st::boxLabel),
-				QMargins(16, 4, 16, 10));
+				QMargins(16, 4, 16, 8));
+
+			// --- Guided @SpamBot Appeal Section (with Human-in-the-Loop Captcha Handoff) ---
+			if (!appealSnap.statusMessage.isEmpty()) {
+				content->add(
+					object_ptr<Ui::FlatLabel>(
+						content,
+						Ayu::UnifiedI18n::Tr(
+							u"Appeal Assistant: %1"_q,
+							u"مُساعد الطعن: %1"_q).arg(appealSnap.statusMessage),
+						st::boxLabel),
+					QMargins(16, 6, 16, 6));
+			}
+
+			if (appealSnap.state == Ayu::AccountHealth::AppealState::AwaitingCaptchaUser) {
+				if (!appealSnap.captchaUrl.isEmpty()) {
+					const auto urlLbl = content->add(
+						object_ptr<Ui::FlatLabel>(
+							content,
+							Ayu::UnifiedI18n::Tr(
+								u"Verification URL (complete in browser, then click Resume):\n%1"_q,
+								u"رابط التحقق (أكمله في المتصفح ثم اضغط استئناف):\n%1"_q).arg(appealSnap.captchaUrl),
+							st::boxLabel),
+						QMargins(16, 4, 16, 6));
+					urlLbl->setSelectable(true);
+
+					const auto openCapBtn = content->add(
+						object_ptr<Ui::SettingsButton>(
+							content,
+							rpl::single(Ayu::UnifiedI18n::Tr(
+								u"Open Verification Link (Captcha)"_q,
+								u"فتح رابط التحقق (Captcha)"_q)),
+							st::settingsButtonNoIcon));
+					openCapBtn->setClickedCallback([=] {
+						Ayu::AccountHealth::SpamBotAppealManager::Instance().openCaptchaUrl(userId);
+					});
+
+					const auto copyCapBtn = content->add(
+						object_ptr<Ui::SettingsButton>(
+							content,
+							rpl::single(Ayu::UnifiedI18n::Tr(
+								u"Copy Verification Link"_q,
+								u"نسخ رابط التحقق"_q)),
+							st::settingsButtonNoIcon));
+					copyCapBtn->setClickedCallback([=] {
+						Ayu::AccountHealth::SpamBotAppealManager::Instance().copyCaptchaUrl(userId);
+						controller->showToast(Ayu::UnifiedI18n::Tr(
+							u"Verification link copied"_q,
+							u"تم نسخ رابط التحقق"_q));
+					});
+				} else {
+					content->add(
+						object_ptr<Ui::FlatLabel>(
+							content,
+							Ayu::UnifiedI18n::Tr(
+								u"Open @SpamBot chat below to complete the verification prompt, then click Resume Appeal."_q,
+								u"افتح محادثة @SpamBot أدناه لإكمال التحقق البشري، ثم اضغط استئناف الطعن."_q),
+							st::boxLabel),
+						QMargins(16, 4, 16, 6));
+				}
+
+				const auto resumeCapBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"I Completed Captcha — Resume Appeal"_q,
+							u"أكملت التحقق — استئناف الطعن"_q)),
+						st::settingsButtonNoIcon));
+				resumeCapBtn->setClickedCallback([=] {
+					Ayu::AccountHealth::SpamBotAppealManager::Instance().resumeAfterCaptcha(userId);
+				});
+			}
+
+			if (appealSnap.active) {
+				const auto cancelAppealBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Cancel Guided Appeal"_q,
+							u"إلغاء الطعن المؤتمت"_q)),
+						st::settingsButtonNoIcon));
+				cancelAppealBtn->setClickedCallback([=] {
+					Ayu::AccountHealth::SpamBotAppealManager::Instance().cancelAppeal(userId);
+				});
+			} else if (appealSnap.cooldownRemainingSec > 0) {
+				const auto hrs = appealSnap.cooldownRemainingSec / 3600;
+				const auto mins = (appealSnap.cooldownRemainingSec % 3600) / 60;
+				content->add(
+					object_ptr<Ui::FlatLabel>(
+						content,
+						Ayu::UnifiedI18n::Tr(
+							u"Appeal cooldown active: next attempt available in %1h %2m."_q,
+							u"قفل التكرار نشط: المحاولة التالية متاحة بعد %1 ساعة و %2 دقيقة."_q)
+							.arg(hrs).arg(mins),
+						st::boxLabel),
+					QMargins(16, 4, 16, 8));
+			} else if (info.health.status == SpamStatus::LimitedTemp
+				|| info.health.status == SpamStatus::LimitedPermanent
+				|| info.peerFlood) {
+				const auto submitAppealBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Submit Guided Appeal via @SpamBot"_q,
+							u"تقديم طعن مُوجّه عبر @SpamBot"_q)),
+						st::settingsButtonNoIcon));
+				submitAppealBtn->setClickedCallback([=] {
+					controller->show(Box([=](not_null<Ui::GenericBox*> abox) {
+						abox->setTitle(rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Guided @SpamBot Appeal"_q,
+							u"مُساعد الطعن عبر @SpamBot"_q)));
+						abox->setWidth(st::boxWidth);
+						abox->verticalLayout()->add(
+							object_ptr<Ui::FlatLabel>(
+								abox,
+								Ayu::UnifiedI18n::Tr(
+									u"Edit your explanation below. The assistant adds 2–5s natural delays and pauses for your manual verification if @SpamBot requests a Captcha. Approval is solely decided by Telegram reviewers."_q,
+									u"عدّل نص الطعن أدناه. يضيف المُساعد تأخيراً طبيعياً (2–5 ثوانٍ) ويتوقف لتكمل الكابتشا بنفسك إن طلبها @SpamBot. قرار القبول يعود حصراً لمراجعي Telegram."_q),
+								st::boxLabel),
+							QMargins(16, 8, 16, 8));
+						const auto field = abox->verticalLayout()->add(
+							object_ptr<Ui::InputField>(
+								abox,
+								st::defaultInputField,
+								Ui::InputField::Mode::MultiLine,
+								rpl::single(Ayu::UnifiedI18n::Tr(
+									u"Appeal explanation..."_q,
+									u"نص الطعن..."_q)),
+								Ayu::AccountHealth::SpamBotAppealManager::Instance().defaultDraftText()),
+							QMargins(16, 0, 16, 12));
+						abox->addButton(
+							rpl::single(Ayu::UnifiedI18n::Tr(u"Start Appeal"_q, u"بدء الطعن"_q)),
+							[=] {
+								const auto txt = field->getLastText().trimmed();
+								if (txt.isEmpty()) {
+									return;
+								}
+								abox->closeBox();
+								Ayu::AccountHealth::SpamBotAppealManager::Instance()
+									.startAppeal(userId, txt);
+							});
+						abox->addButton(tr::lng_cancel(), [=] { abox->closeBox(); });
+					}));
+				});
+			}
+
+			// --- Proactive Cold DM Guard & PEER_FLOOD Auto-Freeze Controls ---
+			const auto guardBtn = content->add(
+				object_ptr<Ui::SettingsButton>(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(
+						u"Enable Cold DM Guard (Cooldown %1s)"_q,
+						u"تفعيل مراقب رسائل الغرباء (فاصل %1 ث)"_q).arg(protCfg.coldDmCooldownSec)),
+					st::settingsButtonNoIcon));
+			guardBtn->toggleOn(rpl::single(protCfg.coldDmGuardEnabled));
+			guardBtn->toggledChanges(
+			) | rpl::on_next([=](bool on) {
+				auto next = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+				next.coldDmGuardEnabled = on;
+				Ayu::UnifiedSettings::Store::Instance().setProtectionFor(userId, next);
+			}, guardBtn->lifetime());
+
+			const auto freezeBtn = content->add(
+				object_ptr<Ui::SettingsButton>(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(
+						u"Auto-Freeze on PEER_FLOOD (%1 min)"_q,
+						u"التجميد التلقائي عند PEER_FLOOD (%1 د)"_q).arg(protCfg.autoFreezeMinutes)),
+					st::settingsButtonNoIcon));
+			freezeBtn->toggleOn(rpl::single(protCfg.autoFreezeOnPeerFlood));
+			freezeBtn->toggledChanges(
+			) | rpl::on_next([=](bool on) {
+				auto next = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+				next.autoFreezeOnPeerFlood = on;
+				Ayu::UnifiedSettings::Store::Instance().setProtectionFor(userId, next);
+			}, freezeBtn->lifetime());
+
+			const auto protMode = prot.modeFor(userId);
+			if (protMode == Ayu::AccountHealth::ProtectionMode::Frozen) {
+				const auto unfreezeBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Unfreeze Cold DMs Now (Manual Override)"_q,
+							u"إلغاء التجميد الآن (استثناء يدوي)"_q)),
+						st::settingsButtonNoIcon));
+				unfreezeBtn->setClickedCallback([=] {
+					Ayu::AccountHealth::ProtectionManager::Instance().unfreeze(userId);
+				});
+			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Bypassed) {
+				const auto resumeProtBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Resume Protection (End Bypass)"_q,
+							u"استئناف الحماية (إنهاء التجاوز)"_q)),
+						st::settingsButtonNoIcon));
+				resumeProtBtn->setClickedCallback([=] {
+					Ayu::AccountHealth::ProtectionManager::Instance().clearBypass(userId);
+				});
+			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Protected) {
+				const auto bypassBtn = content->add(
+					object_ptr<Ui::SettingsButton>(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Pause Protection for 1 Hour (Emergency Bypass)"_q,
+							u"إيقاف الحماية مؤقتاً لمدة ساعة (تجاوز استثنائي)"_q)),
+						st::settingsButtonNoIcon));
+				bypassBtn->setClickedCallback([=] {
+					Ayu::AccountHealth::ProtectionManager::Instance().setTimedBypass(userId, 3600);
+				});
+			}
 
 			const auto openBotBtn = content->add(
 				object_ptr<Ui::SettingsButton>(
@@ -748,9 +972,35 @@ void ShowSingleAccountHealthBox(
 			content->resizeToWidth(box->width());
 		};
 
+		const auto rebuildPending = box->lifetime().make_state<bool>(false);
+		const auto scheduleRebuild = [=] {
+			if (*rebuildPending) {
+				return;
+			}
+			*rebuildPending = true;
+			const auto weakBox = QPointer<Ui::GenericBox>(box.get());
+			crl::on_main([=] {
+				if (!weakBox) {
+					return;
+				}
+				*rebuildPending = false;
+				rebuild();
+			});
+		};
+
 		SpamBotChecker::Instance().changes(
 		) | rpl::on_next([=] {
-			rebuild();
+			scheduleRebuild();
+		}, box->lifetime());
+
+		Ayu::AccountHealth::ProtectionManager::Instance().changes(
+		) | rpl::on_next([=] {
+			scheduleRebuild();
+		}, box->lifetime());
+
+		Ayu::AccountHealth::SpamBotAppealManager::Instance().changes(
+		) | rpl::on_next([=] {
+			scheduleRebuild();
 		}, box->lifetime());
 
 		rebuild();
