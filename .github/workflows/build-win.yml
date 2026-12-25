@@ -145,9 +145,27 @@ jobs:
         shell: pwsh
         run: |
           $before = (Get-PSDrive C).Free / 1GB
-          Remove-Item "$env:TBUILD\ThirdParty\rust", "$env:TBUILD\ThirdParty\msys64", "$env:TBUILD\ThirdParty\Strawberry", "$env:USERPROFILE\.nuget\packages" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item `
+            "$env:TBUILD\ThirdParty\msys64", `
+            "$env:TBUILD\ThirdParty\Strawberry", `
+            "$env:TBUILD\Libraries\win64\tdesktop_rust\target", `
+            "$env:USERPROFILE\.nuget\packages", `
+            "C:\hostedtoolcache\windows\CodeQL", `
+            "C:\hostedtoolcache\windows\node", `
+            "C:\Program Files\Microsoft SQL Server*", `
+            "C:\Program Files (x86)\Microsoft SQL Server*", `
+            "C:\Program Files\Java*", `
+            "C:\Program Files (x86)\Microsoft SDKs\Azure*", `
+            "C:\Program Files\Azure*", `
+            "C:\Program Files\Mono", `
+            "C:\Strawberry", `
+            "C:\MinGW", `
+            "$env:TEMP\*" `
+            -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host ('Disk C: {0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host ('Drive {0}: {1:N1} GB free' -f $_.Name, ($_.Free / 1GB))
+          }
           exit 0
 
       - name: Configure and build AyuGramUnified
