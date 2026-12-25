@@ -1319,6 +1319,12 @@ void AyuSettings::setUnifiedAutoSortByActivity(bool val) {
 	save();
 }
 
+void AyuSettings::setShowCommonChatsTyping(bool val) {
+	if (_showCommonChatsTyping.current() == val) return;
+	_showCommonChatsTyping = val;
+	save();
+}
+
 void to_json(nlohmann::json &j, const AyuSettings &s) {
 	auto ghostAccounts = nlohmann::json::object();
 	for (const auto &[key, value] : s._ghostAccounts) {
@@ -1432,6 +1438,7 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"notificationBlurRadius", s._notificationBlurRadius.current()},
 		{"notificationBlurInStreamerMode", s._notificationBlurInStreamerMode.current()},
 		{"unifiedAutoSortByActivity", s._unifiedAutoSortByActivity.current()},
+		{"showCommonChatsTyping", s._showCommonChatsTyping.current()},
 		{"messageShotSettings", s._messageShotSettings}
 	};
 }
@@ -1571,6 +1578,7 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._notificationBlurRadius = std::clamp(ValueOr(j, "notificationBlurRadius", defaults._notificationBlurRadius.current()), 2, 24);
 	s._notificationBlurInStreamerMode = ValueOr(j, "notificationBlurInStreamerMode", defaults._notificationBlurInStreamerMode.current());
 	s._unifiedAutoSortByActivity = ValueOr(j, "unifiedAutoSortByActivity", defaults._unifiedAutoSortByActivity.current());
+	s._showCommonChatsTyping = ValueOr(j, "showCommonChatsTyping", defaults._showCommonChatsTyping.current());
 
 	const auto messageShotSettings = j.find("messageShotSettings");
 	if (messageShotSettings != j.end() && messageShotSettings->is_object()) {

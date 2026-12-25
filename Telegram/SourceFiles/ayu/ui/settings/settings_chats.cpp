@@ -149,6 +149,17 @@ void BuildGroupsAndChannels(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	builder.addSkip();
 	builder.addDividerText(tr::ayu_SettingsShowMessageShotDescription());
 	builder.addSkip();
+
+	ayu.addSettingToggle({
+		.id = u"ayu/showCommonChatsTyping"_q,
+		.title = tr::ayu_ShowCommonChatsTyping(),
+		.getter = &AyuSettings::showCommonChatsTyping,
+		.setter = &AyuSettings::setShowCommonChatsTyping,
+	});
+
+	builder.addSkip();
+	builder.addDividerText(tr::ayu_ShowCommonChatsTypingDescription());
+	builder.addSkip();
 }
 
 void BuildMarks(

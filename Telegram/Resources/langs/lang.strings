@@ -10057,3 +10057,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 "ayu_AboutText1" = "ToS breaking Telegram client based on {api_link}.";
 "ayu_UpdateAyuGram" = "Update AyuGram";
 "ayu_UtilityRestartRequired" = "The app will close in 5 seconds.";
+"ayu_ShowCommonChatsTyping" = "Common Chats Typing Indicator";
+"ayu_ShowCommonChatsTypingDescription" = "Show in a private chat's subtitle when the user is currently typing or recording in a shared group. Direct private chat typing always takes priority.";
+"ayu_CommonChatsTypingIn" = "in";
+"ayu_CommonChatsTypingFallback" = "common chat";

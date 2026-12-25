@@ -43,6 +43,41 @@ constexpr auto kPostfixes = {
 	return (i != mapping.end()) ? i->second : id;
 }
 
+bool ApplyBuiltinCustomLocalizations() {
+	const auto id = Lang::GetInstance().id().toLower();
+	const auto baseId = Lang::GetInstance().baseId().toLower();
+	const auto lang = !id.isEmpty() ? id : baseId;
+	const auto apply = [](const char *key, const QString &val) {
+		Lang::GetInstance().applyValue(QByteArray(key), val.toUtf8());
+	};
+	Lang::GetInstance().resetValue("ayu_ShowCommonChatsTyping");
+	Lang::GetInstance().resetValue("ayu_ShowCommonChatsTypingDescription");
+	Lang::GetInstance().resetValue("ayu_CommonChatsTypingIn");
+	Lang::GetInstance().resetValue("ayu_CommonChatsTypingFallback");
+	if (lang.startsWith(u"ar"_q)) {
+		apply(
+			"ayu_ShowCommonChatsTyping",
+			u"مؤشر الكتابة في المجموعات المشتركة"_q);
+		apply(
+			"ayu_ShowCommonChatsTypingDescription",
+			u"يعرض أسفل اسم المحادثة الخاصة عندما يكتب أو يسجّل الطرف الآخر في مجموعة مشتركة بينكما. تبقى الأولوية دائماً للكتابة المباشرة في المحادثة الخاصة."_q);
+		apply("ayu_CommonChatsTypingIn", u"في"_q);
+		apply("ayu_CommonChatsTypingFallback", u"مجموعة مشتركة"_q);
+		return true;
+	} else if (lang.startsWith(u"ru"_q)) {
+		apply(
+			"ayu_ShowCommonChatsTyping",
+			u"Индикатор печати в общих группах"_q);
+		apply(
+			"ayu_ShowCommonChatsTypingDescription",
+			u"Показывает в подзаголовке личного чата, когда собеседник печатает или записывает в общей группе. Статус прямого чата всегда в приоритете."_q);
+		apply("ayu_CommonChatsTypingIn", u"в"_q);
+		apply("ayu_CommonChatsTypingFallback", u"общем чате"_q);
+		return true;
+	}
+	return false;
+}
+
 } // namespace
 
 AyuLanguage *AyuLanguage::instance = nullptr;
@@ -83,6 +118,7 @@ QString AyuLanguage::getCachePath(const QString &langId) const {
 }
 
 void AyuLanguage::loadCachedLanguage() {
+	const auto appliedBuiltin = ApplyBuiltinCustomLocalizations();
 	const auto langPackId = Lang::GetInstance().id();
 	const auto langPackBaseId = Lang::GetInstance().baseId();
 	auto finalLangPackId = MapLangId(langPackId);
@@ -91,6 +127,9 @@ void AyuLanguage::loadCachedLanguage() {
 		finalLangPackId = langPackBaseId;
 	}
 	if (finalLangPackId.isEmpty()) {
+		if (appliedBuiltin) {
+			Lang::GetInstance().notifyUpdated();
+		}
 		return;
 	}
 
@@ -99,11 +138,15 @@ void AyuLanguage::loadCachedLanguage() {
 	if (!file.exists()) {
 		const auto basePath = getCachePath(langPackBaseId);
 		if (!QFile::exists(basePath)) {
+			if (appliedBuiltin) {
+				Lang::GetInstance().notifyUpdated();
+			}
 			return;
 		}
 		file.setFileName(basePath);
 	}
 
+	auto appliedJson = false;
 	if (file.open(QIODevice::ReadOnly)) {
 		const auto data = file.readAll();
 		file.close();
@@ -113,7 +156,11 @@ void AyuLanguage::loadCachedLanguage() {
 		if (error.error == QJsonParseError::NoError) {
 			LOG(("Loading cached AyuGram language: %1").arg(finalLangPackId));
 			applyLanguageJson(doc);
+			appliedJson = true;
 		}
+	}
+	if (appliedBuiltin || appliedJson) {
+		Lang::GetInstance().notifyUpdated();
 	}
 }
 
@@ -201,6 +248,9 @@ void AyuLanguage::fetchFinished(not_null<QNetworkReply*> reply) {
 }
 
 void AyuLanguage::applyLanguageJson(const QJsonDocument &doc) {
+	// Apply builtin fallbacks BEFORE JSON keys so external/cached language packs
+	// always override defaults and are never overwritten or reset.
+	ApplyBuiltinCustomLocalizations();
 	const auto json = doc.object();
 	const auto pcSuffix = u"_PC"_q;
 	for (const auto &brokenKey : json.keys()) {

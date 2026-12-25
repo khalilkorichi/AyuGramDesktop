@@ -8,6 +8,7 @@
 
 #include "ayu/data/ayu_database.h"
 #include "ayu/features/account_health/spambot_checker.h"
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "ayu/features/translator/ayu_translator.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/ayu_logo.h"
@@ -51,6 +52,7 @@ void InitDatabase() {
 	AyuDatabase::initialize();
 	Ayu::UnifiedHub::Manager::Instance().initialize();
 	Ayu::AccountHealth::SpamBotChecker::Instance().initialize();
+	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance().initialize();
 }
 
 void InitWorker() {

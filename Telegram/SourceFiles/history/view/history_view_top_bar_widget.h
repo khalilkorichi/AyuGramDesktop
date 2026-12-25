@@ -149,6 +149,7 @@ protected:
 
 private:
 	struct EmojiInteractionSeenAnimation;
+	struct CommonChatTypingAnimation;
 
 	[[nodiscard]] bool rootChatsListBar() const;
 	[[nodiscard]] bool communityChatsListBar() const;
@@ -179,6 +180,15 @@ private:
 	void unrippleMenuButton();
 
 	void handleEmojiInteractionSeen(const QString &emoticon);
+	void refreshCommonChatTyping();
+	bool paintCommonChatSendAction(
+		Painter &p,
+		int x,
+		int y,
+		int availableWidth,
+		int outerWidth,
+		style::color fg,
+		crl::time now);
 	bool paintSendAction(
 		Painter &p,
 		int x,
@@ -195,6 +205,11 @@ private:
 
 	void paintTopBar(Painter &p);
 	[[nodiscard]] PeerData *titleNamePeer() const;
+	int paintUnifiedPills(
+		Painter &p,
+		int left,
+		int top,
+		int availableWidth);
 	void paintStatus(
 		Painter &p,
 		int left,
@@ -224,6 +239,7 @@ private:
 	ActiveChat _activeChat;
 	QString _customTitleText;
 	std::unique_ptr<EmojiInteractionSeenAnimation> _emojiInteractionSeen;
+	std::unique_ptr<CommonChatTypingAnimation> _commonChatTyping;
 	rpl::lifetime _activeChatLifetime;
 
 	Ui::PeerBadge _titleBadge;
@@ -279,6 +295,7 @@ private:
 	bool _titlePeerTextOnline = false;
 	int _leftTaken = 0;
 	int _rightTaken = 0;
+	int _commonChatAnimX = 0;
 	float64 _titleShownRatio = 1.;
 	bool _animatingMode = false;
 	std::unique_ptr<Ui::InfiniteRadialAnimation> _connecting;

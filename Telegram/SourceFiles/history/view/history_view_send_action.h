@@ -60,6 +60,9 @@ public:
 	[[nodiscard]] QString actionText() const {
 		return _sendActionString;
 	}
+	[[nodiscard]] bool hasActiveAction() const {
+		return !_typing.empty() || !_sendActions.empty();
+	}
 
 private:
 	const not_null<History*> _history;

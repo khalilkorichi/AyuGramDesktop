@@ -77,6 +77,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "boxes/peers/edit_participants_box.h"
 #include "window/window_controller.h"
@@ -118,6 +119,17 @@ struct TopBarWidget::EmojiInteractionSeenAnimation {
 	Ui::SendActionAnimation animation;
 	Ui::Animations::Basic scheduler;
 	Ui::Text::String text = { st::dialogsTextWidthMin };
+	crl::time till = 0;
+};
+
+struct TopBarWidget::CommonChatTypingAnimation {
+	Ui::SendActionAnimation animation;
+	Ui::Animations::Basic scheduler;
+	base::Timer expiryTimer;
+	Ui::Text::String text = { st::dialogsTextWidthMin };
+	PeerId chatPeerId = 0;
+	Api::SendProgressType type = Api::SendProgressType::Typing;
+	QString subtitle;
 	crl::time till = 0;
 };
 
@@ -256,8 +268,41 @@ TopBarWidget::TopBarWidget(
 		session().data().sendActionManager().animationUpdated(
 		) | rpl::filter([=](const AnimationUpdate &update) {
 			return (update.thread == _activeChat.key.thread());
-		}) | rpl::on_next([=] {
+		}) | rpl::on_next([=](const AnimationUpdate &upd) {
+			if (upd.textUpdated) {
+				refreshCommonChatTyping();
+			}
 			update();
+		}, lifetime());
+	}
+
+	{
+		using CommonUpdate = Ayu::CommonChatsTyping::ActivityUpdate;
+		Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance().updates(
+		) | rpl::filter([=](const CommonUpdate &upd) {
+			if (!upd.accountUserId) {
+				return true;
+			}
+			if (upd.accountUserId != session().userId().bare) {
+				return false;
+			}
+			const auto peer = _activeChat.key.peer();
+			const auto user = peer ? peer->asUser() : nullptr;
+			return user && (peerToUser(user->id).bare == upd.targetUserId);
+		}) | rpl::on_next([=] {
+			refreshCommonChatTyping();
+		}, lifetime());
+
+		AyuSettings::getInstance().showCommonChatsTypingChanges(
+		) | rpl::on_next([=](bool enabled) {
+			if (enabled && _activeChat.section == Section::History) {
+				if (const auto history = _activeChat.key.history()) {
+					if (const auto user = history->peer->asUser()) {
+						Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+							.ensureCommonChatsLoaded(&session(), user);
+					}
+				}
+			}
 		}, lifetime());
 	}
 
@@ -279,6 +324,11 @@ TopBarWidget::TopBarWidget(
 					| UpdateFlag::SpamMark))
 			&& (update.peer == titleNamePeer())) {
 			TopBarWidget::update();
+		}
+		if ((update.flags & UpdateFlag::Name)
+			&& _commonChatTyping
+			&& (_commonChatTyping->chatPeerId == update.peer->id)) {
+			refreshCommonChatTyping();
 		}
 		if (update.flags & UpdateFlag::HasCalls) {
 			if (update.peer->isUser()
@@ -360,6 +410,7 @@ void TopBarWidget::connectingAnimationCallback() {
 }
 
 void TopBarWidget::refreshLang() {
+	refreshCommonChatTyping();
 	InvokeQueued(this, [this] { updateControlsGeometry(); });
 }
 
@@ -779,16 +830,33 @@ void TopBarWidget::paintTopBar(Painter &p) {
 		});
 
 		p.setFont(st::dialogsTextFont);
-		if (!paintConnectingState(p, statusleft, statustop, width())
-			&& !paintSendAction(
+		if (!paintConnectingState(p, statusleft, statustop, width())) {
+			const auto pillsShift = paintUnifiedPills(
 				p,
 				statusleft,
 				statustop,
-				statuswidth,
-				width(),
-				st::historyStatusFgTyping,
-				now)) {
-			paintStatus(p, statusleft, statustop, statuswidth, width());
+				statuswidth);
+			const auto innerLeft = statusleft + pillsShift;
+			const auto innerWidth = std::max(0, statuswidth - pillsShift);
+			_commonChatAnimX = innerLeft;
+			if (!paintSendAction(
+					p,
+					innerLeft,
+					statustop,
+					innerWidth,
+					width(),
+					st::historyStatusFgTyping,
+					now)
+				&& !paintCommonChatSendAction(
+					p,
+					innerLeft,
+					statustop,
+					innerWidth,
+					width(),
+					st::historyStatusFgTyping,
+					now)) {
+				paintStatus(p, innerLeft, statustop, innerWidth, width());
+			}
 		}
 	}
 }
@@ -806,6 +874,35 @@ PeerData *TopBarWidget::titleNamePeer() const {
 		: sublist
 		? sublist->sublistPeer().get()
 		: nullptr;
+}
+
+bool TopBarWidget::paintCommonChatSendAction(
+		Painter &p,
+		int x,
+		int y,
+		int availableWidth,
+		int outerWidth,
+		style::color fg,
+		crl::time now) {
+	const auto state = _commonChatTyping.get();
+	if (!state || state->till <= now || availableWidth <= 0) {
+		return false;
+	}
+	const auto animWidth = state->animation.width();
+	if (animWidth > 0 && availableWidth > animWidth) {
+		state->animation.paint(
+			p,
+			fg,
+			x,
+			y + st::normalFont->ascent,
+			outerWidth,
+			now);
+		x += animWidth;
+		availableWidth -= animWidth;
+	}
+	p.setPen(fg);
+	state->text.drawElided(p, x, y, availableWidth);
+	return true;
 }
 
 bool TopBarWidget::paintSendAction(
@@ -863,12 +960,12 @@ bool TopBarWidget::paintConnectingState(
 	return true;
 }
 
-void TopBarWidget::paintStatus(
+int TopBarWidget::paintUnifiedPills(
 		Painter &p,
 		int left,
 		int top,
-		int availableWidth,
-		int outerWidth) {
+		int availableWidth) {
+	auto totalShift = 0;
 	if (_controller->window().unifiedHubMode()) {
 		const auto userId = static_cast<ID>(session().userId().bare);
 		auto &manager = Ayu::UnifiedHub::Manager::Instance();
@@ -891,6 +988,7 @@ void TopBarWidget::paintStatus(
 			p.setFont(st::dialogsTextFont);
 			const auto shift = pillW + 6;
 			left += shift;
+			totalShift += shift;
 			availableWidth = std::max(0, availableWidth - shift);
 		}
 	}
@@ -917,11 +1015,19 @@ void TopBarWidget::paintStatus(
 				p.drawText(tagRect, Qt::AlignCenter, tagText);
 				p.setFont(st::dialogsTextFont);
 				const auto shift = tagW + 6;
-				left += shift;
-				availableWidth = std::max(0, availableWidth - shift);
+				totalShift += shift;
 			}
 		}
 	}
+	return totalShift;
+}
+
+void TopBarWidget::paintStatus(
+		Painter &p,
+		int left,
+		int top,
+		int availableWidth,
+		int outerWidth) {
 	using Section = Dialogs::EntryState::Section;
 	const auto section = _activeChat.section;
 	if (section == Section::Replies || section == Section::SavedSublist) {
@@ -1016,10 +1122,14 @@ void TopBarWidget::backClicked() {
 void TopBarWidget::setActiveChat(
 		ActiveChat activeChat,
 		SendActionPainter *sendAction) {
+	const auto sendActionChanged = (_sendAction != sendAction);
 	_sendAction = sendAction;
 	if (_activeChat.key == activeChat.key
 		&& _activeChat.section == activeChat.section) {
 		_activeChat = activeChat;
+		if (sendActionChanged) {
+			refreshCommonChatTyping();
+		}
 		return;
 	}
 	const auto topicChanged = (_activeChat.key.topic()
@@ -1036,6 +1146,7 @@ void TopBarWidget::setActiveChat(
 		_titleBadge.unload();
 		_titleNameVersion = 0;
 		_emojiInteractionSeen = nullptr;
+		_commonChatTyping = nullptr;
 		_activeChatLifetime.destroy();
 		if (const auto peer = _activeChat.key.peer()) {
 			session().changes().peerFlagsValue(
@@ -1101,13 +1212,109 @@ void TopBarWidget::setActiveChat(
 			}, _activeChatLifetime);
 		}
 	}
+	if (_activeChat.section == Section::History) {
+		if (const auto history = _activeChat.key.history()) {
+			if (const auto user = history->peer->asUser()) {
+				Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+					.ensureCommonChatsLoaded(&session(), user);
+			}
+		}
+	}
 	updateUnreadBadge();
 	refreshInfoButton();
 	closeMenu();
 	updateOnlineDisplay();
+	refreshCommonChatTyping();
 	updateControlsVisibility();
 	refreshUnreadBadge();
 	setupDragOnBackButton();
+}
+
+void TopBarWidget::refreshCommonChatTyping() {
+	const auto history = _activeChat.key.history();
+	const auto user = (history && _activeChat.section == Section::History)
+		? history->peer->asUser()
+		: nullptr;
+	if (!user) {
+		if (_commonChatTyping) {
+			_commonChatTyping = nullptr;
+			update();
+		}
+		return;
+	}
+	const auto now = crl::now();
+	const auto hasDirectPrivate = (_sendAction && _sendAction->hasActiveAction())
+		|| (_emojiInteractionSeen && _emojiInteractionSeen->till > now);
+	const auto resolved = Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+		.activeActivity(&session(), user, hasDirectPrivate);
+	if (!resolved.has_value()) {
+		if (_commonChatTyping) {
+			_commonChatTyping = nullptr;
+			update();
+		}
+		return;
+	}
+
+	auto state = _commonChatTyping.get();
+	if (!state) {
+		_commonChatTyping = std::make_unique<CommonChatTypingAnimation>();
+		state = _commonChatTyping.get();
+		state->type = resolved->progressType;
+		state->animation.start(resolved->progressType);
+		state->expiryTimer.setCallback([=] {
+			refreshCommonChatTyping();
+		});
+		state->scheduler.init([=] {
+			const auto tickNow = crl::now();
+			if (!_commonChatTyping || _commonChatTyping->till <= tickNow) {
+				if (_commonChatTyping) {
+					_commonChatTyping->scheduler.stop();
+				}
+				crl::on_main(this, [=] {
+					refreshCommonChatTyping();
+				});
+			} else if (!_connecting
+				&& !(_sendAction && _sendAction->hasActiveAction())
+				&& !(_emojiInteractionSeen
+					&& _emojiInteractionSeen->till > tickNow)) {
+				const auto skip = st::topBarArrowPadding.bottom();
+				const auto animW = _commonChatTyping->animation.width();
+				const auto animX = (_commonChatAnimX > 0)
+					? _commonChatAnimX
+					: _leftTaken;
+				update(
+					animX,
+					st::topBarHeight - skip - st::dialogsTextFont->height,
+					animW,
+					st::dialogsTextFont->height);
+			}
+		});
+	} else if (state->type != resolved->progressType) {
+		state->type = resolved->progressType;
+		state->animation.start(resolved->progressType);
+	}
+	state->chatPeerId = resolved->chatPeerId;
+	state->till = resolved->until;
+	if (state->subtitle != resolved->formattedSubtitle) {
+		state->subtitle = resolved->formattedSubtitle;
+		state->text.setText(
+			st::dialogsTextStyle,
+			state->subtitle,
+			Ui::NameTextOptions());
+	}
+	const auto remaining = std::max<crl::time>(1, resolved->until - now);
+	if (anim::Disabled()) {
+		if (state->scheduler.animating()) {
+			state->scheduler.stop();
+		}
+		state->expiryTimer.callOnce(remaining);
+	} else {
+		state->expiryTimer.cancel();
+		if (!state->scheduler.animating()) {
+			state->scheduler.start();
+		}
+	}
+	update();
 }
 
 void TopBarWidget::handleEmojiInteractionSeen(const QString &emoticon) {
@@ -1123,6 +1330,7 @@ void TopBarWidget::handleEmojiInteractionSeen(const QString &emoticon) {
 					if (_emojiInteractionSeen
 						&& _emojiInteractionSeen->till <= crl::now()) {
 						_emojiInteractionSeen = nullptr;
+						refreshCommonChatTyping();
 						update();
 					}
 				});
@@ -1142,6 +1350,7 @@ void TopBarWidget::handleEmojiInteractionSeen(const QString &emoticon) {
 		st::dialogsTextStyle,
 		tr::lng_user_action_watching_animations(tr::now, lt_emoji, emoticon),
 		Ui::NameTextOptions());
+	refreshCommonChatTyping();
 	update();
 }
 

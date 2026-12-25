@@ -11,6 +11,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_send_action.h"
 #include "history/history.h"
 
+// AyuGram includes
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
+
 namespace Data {
 
 SendActionManager::SendActionManager()
@@ -53,6 +56,8 @@ void SendActionManager::registerFor(
 	if (history->peer->isSelf()) {
 		return;
 	}
+	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+		.onSendAction(history, user, action);
 	const auto sendAction = lookupPainter(history, rootId);
 	if (!sendAction) {
 		return;

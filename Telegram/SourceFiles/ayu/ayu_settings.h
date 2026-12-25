@@ -417,6 +417,7 @@ public:
 	[[nodiscard]] bool notificationBlurInStreamerMode() const { return _notificationBlurInStreamerMode.current(); }
 	[[nodiscard]] bool isNotificationBlurEffective() const;
 	[[nodiscard]] bool unifiedAutoSortByActivity() const { return _unifiedAutoSortByActivity.current(); }
+	[[nodiscard]] bool showCommonChatsTyping() const { return _showCommonChatsTyping.current(); }
 
 	void setSaveDeletedMessages(bool val);
 	void setSaveMessagesHistory(bool val);
@@ -516,6 +517,7 @@ public:
 	void setNotificationBlurRadius(int val);
 	void setNotificationBlurInStreamerMode(bool val);
 	void setUnifiedAutoSortByActivity(bool val);
+	void setShowCommonChatsTyping(bool val);
 
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeValue() const { return _useGlobalGhostMode.value(); }
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeChanges() const { return _useGlobalGhostMode.changes(); }
@@ -708,6 +710,8 @@ public:
 	[[nodiscard]] rpl::producer<int> notificationBlurRadiusValue() const { return _notificationBlurRadius.value(); }
 	[[nodiscard]] rpl::producer<bool> notificationBlurInStreamerModeValue() const { return _notificationBlurInStreamerMode.value(); }
 	[[nodiscard]] rpl::producer<bool> unifiedAutoSortByActivityValue() const { return _unifiedAutoSortByActivity.value(); }
+	[[nodiscard]] rpl::producer<bool> showCommonChatsTypingValue() const { return _showCommonChatsTyping.value(); }
+	[[nodiscard]] rpl::producer<bool> showCommonChatsTypingChanges() const { return _showCommonChatsTyping.changes(); }
 
 	friend void to_json(nlohmann::json &j, const AyuSettings &s);
 	friend void from_json(const nlohmann::json &j, AyuSettings &s);
@@ -816,6 +820,7 @@ private:
 	rpl::variable<int> _notificationBlurRadius = 10;
 	rpl::variable<bool> _notificationBlurInStreamerMode = true;
 	rpl::variable<bool> _unifiedAutoSortByActivity = true;
+	rpl::variable<bool> _showCommonChatsTyping = true;
 
 	rpl::variable<bool> _useGlobalGhostMode = true;
 	std::map<uint64, std::unique_ptr<GhostModeAccountSettings>> _ghostAccounts;

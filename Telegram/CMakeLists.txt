@@ -284,6 +284,9 @@ set(ayugram_files
         ayu/features/filters/filters_utils.h
         ayu/features/account_health/spambot_checker.cpp
         ayu/features/account_health/spambot_checker.h
+        ayu/features/common_chats_typing/common_chats_typing_core.h
+        ayu/features/common_chats_typing/common_chats_typing_tracker.cpp
+        ayu/features/common_chats_typing/common_chats_typing_tracker.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
         ayu/features/bulk_send/bulk_send_manager.cpp

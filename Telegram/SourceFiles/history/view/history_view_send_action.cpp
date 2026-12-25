@@ -23,6 +23,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "ayu/features/filters/filters_controller.h"
 
 
@@ -417,6 +418,8 @@ bool SendActionPainter::updateNeedsAnimating(crl::time now, bool force) {
 }
 
 void SendActionPainter::clear(not_null<UserData*> from) {
+	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+		.onActionCleared(_history, from);
 	auto updateAtMs = crl::time(0);
 	auto i = _typing.find(from);
 	if (i != _typing.cend()) {

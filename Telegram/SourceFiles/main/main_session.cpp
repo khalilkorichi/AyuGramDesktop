@@ -63,6 +63,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/layers/generic_box.h"
 #include "ui/text/text_utilities.h"
 #include "wallet/wallet_panel.h"
+
+// AyuGram includes
+#include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
 #include "wallet/wallet_session.h"
 #include "window/window_controller.h"
 #include "window/window_lock_widgets.h"
@@ -380,6 +383,8 @@ void Session::finishLogout() {
 }
 
 Session::~Session() {
+	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance()
+		.clearSession(_userId.bare);
 	Wallet::CloseWallet(this);
 	unlockTerms();
 	data().clear();
