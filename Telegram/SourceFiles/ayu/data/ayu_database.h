@@ -83,9 +83,21 @@ void upsertUnifiedChatMeta(const UnifiedChatMeta &meta);
 void removeUnifiedChatMeta(ID userId, ID peerId);
 
 [[nodiscard]] bool hasBulkSentTo(ID accountUserId, ID targetUserId);
+[[nodiscard]] std::vector<ID> getBulkSentTargets(ID accountUserId);
 [[nodiscard]] int countBulkSentSince(ID accountUserId, int sinceUnixTime);
 void addBulkSendLog(const BulkSendLog &entry);
+void removeBulkSendLog(ID accountUserId, ID targetUserId);
 void clearBulkSendLogs(ID accountUserId);
+
+[[nodiscard]] std::vector<BulkSendRecord> getBulkSendRecords(
+	ID accountUserId,
+	int limit = 200);
+void addBulkSendRecord(const BulkSendRecord &record);
+void removeBulkSendRecord(ID accountUserId, ID targetUserId);
+void clearBulkSendRecords(ID accountUserId);
+
+[[nodiscard]] std::vector<AccountHealthCache> getAllAccountHealth();
+void upsertAccountHealth(const AccountHealthCache &entry);
 
 [[nodiscard]] std::vector<QuickReplySnippet> getAllQuickReplies();
 void addQuickReply(const QuickReplySnippet &snippet);

@@ -1,0 +1,77 @@
+// This is the source code of AyuGram for Desktop.
+//
+// We do not and cannot prevent the use of our code,
+// but be respectful and credit the original author.
+//
+// Copyright @Radolyn, 2026
+#pragma once
+
+#include "base/basic_types.h"
+
+#include <QtCore/QString>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace Window {
+class SessionController;
+} // namespace Window
+
+namespace Ayu::AccountHealth {
+
+enum class SpamStatus : int {
+	Unknown = 0,
+	Checking = 1,
+	Clean = 2,
+	LimitedTemp = 3,
+	LimitedPermanent = 4,
+	Error = 5,
+};
+
+struct HealthInfo {
+	uint64 userId = 0;
+	SpamStatus status = SpamStatus::Unknown;
+	QString summary;
+	QString rawReply;
+	int checkedAt = 0;
+};
+
+class SpamBotChecker final {
+public:
+	static SpamBotChecker &Instance();
+
+	void initialize();
+
+	[[nodiscard]] HealthInfo healthFor(uint64 userId) const;
+	[[nodiscard]] bool isChecking(uint64 userId) const;
+	[[nodiscard]] bool isAnyChecking() const;
+
+	void checkAccount(uint64 userId);
+	void checkAllAccounts();
+	void openSpamBotChat(
+		not_null<Window::SessionController*> controller,
+		uint64 userId);
+
+	[[nodiscard]] rpl::producer<> changes() const {
+		return _changes.events();
+	}
+
+private:
+	SpamBotChecker() = default;
+
+	void startWithPeer(uint64 userId, PeerId botPeerId);
+	void pollReply(uint64 userId, PeerId botPeerId, int beforeMsgId, int attempt);
+	void finishCheck(
+		uint64 userId,
+		SpamStatus status,
+		const QString &summary,
+		const QString &rawReply,
+		bool persist);
+
+	bool _initialized = false;
+	std::unordered_map<uint64, HealthInfo> _cache;
+	std::unordered_set<uint64> _checking;
+	rpl::event_stream<> _changes;
+
+};
+
+} // namespace Ayu::AccountHealth

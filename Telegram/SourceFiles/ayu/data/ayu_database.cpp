@@ -198,6 +198,29 @@ auto storage = make_storage(
 		make_column("shortcut", &QuickReplySnippet::shortcut),
 		make_column("title", &QuickReplySnippet::title),
 		make_column("text", &QuickReplySnippet::text)
+	),
+	make_table<AccountHealthCache>(
+		"AccountHealthCache",
+		make_column("userId", &AccountHealthCache::userId, primary_key()),
+		make_column("status", &AccountHealthCache::status),
+		make_column("summary", &AccountHealthCache::summary),
+		make_column("rawReply", &AccountHealthCache::rawReply),
+		make_column("checkedAt", &AccountHealthCache::checkedAt)
+	),
+	make_index(
+		"idx_bulk_send_record_account_date",
+		column<BulkSendRecord>(&BulkSendRecord::accountUserId),
+		column<BulkSendRecord>(&BulkSendRecord::sentDate)),
+	make_table<BulkSendRecord>(
+		"BulkSendRecord",
+		make_column("fakeId", &BulkSendRecord::fakeId, primary_key().autoincrement()),
+		make_column("accountUserId", &BulkSendRecord::accountUserId),
+		make_column("targetUserId", &BulkSendRecord::targetUserId),
+		make_column("targetName", &BulkSendRecord::targetName),
+		make_column("targetUsername", &BulkSendRecord::targetUsername),
+		make_column("status", &BulkSendRecord::status),
+		make_column("detail", &BulkSendRecord::detail),
+		make_column("sentDate", &BulkSendRecord::sentDate)
 	)
 );
 
@@ -334,8 +357,10 @@ void initialize() {
 
 	try {
 		storage.pragma.journal_mode(journal_mode::WAL);
+		storage.pragma.synchronous(1); // NORMAL: fast WAL writes without full fsync UI stalls
+		storage.pragma.busy_timeout(3000);
 	} catch (const std::exception &ex) {
-		LOG(("Failed to enable WAL: %1").arg(ex.what()));
+		LOG(("Failed to configure SQLite performance pragmas: %1").arg(ex.what()));
 	}
 }
 
@@ -921,6 +946,112 @@ void clearBulkSendLogs(ID accountUserId) {
 		);
 	} catch (const std::exception &ex) {
 		LOG(("Failed to clear BulkSendLog: %1").arg(ex.what()));
+	}
+}
+
+std::vector<ID> getBulkSentTargets(ID accountUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.select(
+			&BulkSendLog::targetUserId,
+			where(c(&BulkSendLog::accountUserId) == accountUserId)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to fetch BulkSendLog targets: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void removeBulkSendLog(ID accountUserId, ID targetUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<BulkSendLog>(
+			where(
+				c(&BulkSendLog::accountUserId) == accountUserId
+				and c(&BulkSendLog::targetUserId) == targetUserId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to remove BulkSendLog entry: %1").arg(ex.what()));
+	}
+}
+
+std::vector<BulkSendRecord> getBulkSendRecords(ID accountUserId, int maxRows) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.get_all<BulkSendRecord>(
+			where(c(&BulkSendRecord::accountUserId) == accountUserId),
+			order_by(&BulkSendRecord::fakeId).desc(),
+			limit(maxRows)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to get BulkSendRecords: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void addBulkSendRecord(const BulkSendRecord &record) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.insert(record);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to insert BulkSendRecord: %1").arg(ex.what()));
+	}
+}
+
+void removeBulkSendRecord(ID accountUserId, ID targetUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<BulkSendRecord>(
+			where(
+				c(&BulkSendRecord::accountUserId) == accountUserId
+				and c(&BulkSendRecord::targetUserId) == targetUserId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to remove BulkSendRecord: %1").arg(ex.what()));
+	}
+}
+
+void clearBulkSendRecords(ID accountUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<BulkSendRecord>(
+			where(c(&BulkSendRecord::accountUserId) == accountUserId)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to clear BulkSendRecords: %1").arg(ex.what()));
+	}
+}
+
+std::vector<AccountHealthCache> getAllAccountHealth() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.get_all<AccountHealthCache>();
+	} catch (const std::exception &ex) {
+		LOG(("Failed to get AccountHealthCache: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void upsertAccountHealth(const AccountHealthCache &entry) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.replace(entry);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to upsert AccountHealthCache: %1").arg(ex.what()));
 	}
 }
 

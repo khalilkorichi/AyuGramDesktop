@@ -73,13 +73,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h"
 
 #include <QtGui/QGuiApplication>
+#include <QtGui/QPainterPath>
 #include <QtGui/QPen>
 #include <QtCore/QBuffer>
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/ayu_userpic.h"
+#include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "styles/style_info.h"
@@ -933,16 +936,97 @@ void SetupAccountsWrap(
 	return result;
 }
 
+class AccountHealthIconButton final : public Ui::AbstractButton {
+public:
+	AccountHealthIconButton(QWidget *parent, uint64 userId)
+	: AbstractButton(parent)
+	, _userId(userId) {
+		resize(26, 26);
+		setCursor(style::cur_pointer);
+		setToolTip(u"Account Health (@SpamBot) — Click for details"_q);
+
+		Ayu::AccountHealth::SpamBotChecker::Instance().changes(
+		) | rpl::on_next([=] {
+			update();
+		}, lifetime());
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+
+		const auto health = Ayu::AccountHealth::SpamBotChecker::Instance()
+			.healthFor(_userId);
+		QColor color = QColor(0x94, 0xA3, 0xB8);
+		using S = Ayu::AccountHealth::SpamStatus;
+		switch (health.status) {
+		case S::Clean: color = QColor(0x22, 0xC5, 0x5E); break;
+		case S::LimitedTemp: color = QColor(0xF5, 0x9E, 0x0B); break;
+		case S::LimitedPermanent:
+		case S::Error: color = QColor(0xEF, 0x44, 0x44); break;
+		case S::Checking: color = QColor(0x3B, 0x82, 0xF6); break;
+		default: break;
+		}
+
+		if (isOver()) {
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(color.red(), color.green(), color.blue(), 40));
+			p.drawEllipse(rect().adjusted(1, 1, -1, -1));
+		}
+
+		// Draw crisp mini shield silhouette
+		QPainterPath shield;
+		const auto cx = width() * 0.5;
+		shield.moveTo(cx, 5.5);
+		shield.lineTo(cx + 6.5, 8.0);
+		shield.lineTo(cx + 6.5, 13.0);
+		shield.cubicTo(cx + 6.5, 17.0, cx + 3.2, 19.6, cx, 21.0);
+		shield.cubicTo(cx - 3.2, 19.6, cx - 6.5, 17.0, cx - 6.5, 13.0);
+		shield.lineTo(cx - 6.5, 8.0);
+		shield.closeSubpath();
+
+		p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+		p.setBrush(QColor(color.red(), color.green(), color.blue(), 42));
+		p.drawPath(shield);
+
+		// Center indicator mark inside shield
+		if (health.status == S::Clean) {
+			p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+			p.drawLine(QPointF(cx - 2.6, 13.0), QPointF(cx - 0.6, 15.0));
+			p.drawLine(QPointF(cx - 0.6, 15.0), QPointF(cx + 3.0, 11.2));
+		} else if (health.status == S::LimitedTemp
+			|| health.status == S::LimitedPermanent
+			|| health.status == S::Error) {
+			p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap));
+			p.drawLine(QPointF(cx, 10.2), QPointF(cx, 13.6));
+			p.setPen(Qt::NoPen);
+			p.setBrush(color);
+			p.drawEllipse(QPointF(cx, 16.0), 1.0, 1.0);
+		} else {
+			p.setPen(Qt::NoPen);
+			p.setBrush(color);
+			p.drawEllipse(QPointF(cx, 13.2), 1.8, 1.8);
+		}
+	}
+
+private:
+	uint64 _userId = 0;
+
+};
+
 [[nodiscard]] object_ptr<Ui::SettingsButton> MakeAccountButton(
 		QWidget *parent,
 		not_null<Window::SessionController*> window,
 		not_null<::Main::Account*> account,
 		Fn<void(Qt::KeyboardModifiers)> callback,
+		Fn<void(uint64)> healthCallback,
 		bool locked) {
 	const auto active = (account == &window->session().account())
 		&& !window->window().unifiedHubMode();
 	const auto session = &account->session();
 	const auto user = session->user();
+	const auto uid = session->userId().bare;
 
 	auto text = rpl::single(
 		user->name()
@@ -957,8 +1041,11 @@ void SetupAccountsWrap(
 		st::mainMenuAddAccountButton);
 	const auto raw = result.data();
 
+	constexpr auto kHealthBtnReserve = 30;
 	{
-		const auto container = Badge::AddRight(raw, st::mainMenuAccountLine);
+		const auto container = Badge::AddRight(
+			raw,
+			st::mainMenuAccountLine + kHealthBtnReserve);
 		const auto composedBadge = Ui::CreateChild<ComposedBadge>(
 			container.get(),
 			raw,
@@ -972,6 +1059,18 @@ void SetupAccountsWrap(
 			container->resize(s);
 		}, container->lifetime());
 	}
+
+	const auto healthBtn = Ui::CreateChild<AccountHealthIconButton>(raw, uid);
+	healthBtn->raise();
+	raw->sizeValue(
+	) | rpl::on_next([=](const QSize &s) {
+		healthBtn->moveToRight(10, (s.height() - healthBtn->height()) / 2, s.width());
+	}, healthBtn->lifetime());
+	healthBtn->setClickedCallback([=] {
+		if (healthCallback) {
+			healthCallback(uid);
+		}
+	});
 
 	struct State {
 		State(QWidget *parent) : userpic(parent) {
@@ -1302,11 +1401,26 @@ void AccountsList::rebuild() {
 						std::move(activate));
 				}
 			};
+			const auto winPtr = &_controller->window();
+			auto healthCb = [=](uint64 targetUid) {
+				if (_reordering) {
+					return;
+				}
+				crl::on_main(winPtr, [=] {
+					if (const auto activeCtrl = winPtr->sessionController()) {
+						Ayu::PowerTools::ShowSingleAccountHealthBox(
+							activeCtrl,
+							targetUid);
+					}
+				});
+				_closeRequests.fire({});
+			};
 			button.reset(inner->add(MakeAccountButton(
 				inner,
 				_controller,
 				account,
 				std::move(callback),
+				std::move(healthCb),
 				nextIsLocked)));
 		}
 	}

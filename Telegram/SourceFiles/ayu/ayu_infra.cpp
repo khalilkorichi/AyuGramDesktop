@@ -7,6 +7,7 @@
 #include "ayu/ayu_infra.h"
 
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/translator/ayu_translator.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/ayu_logo.h"
@@ -49,6 +50,7 @@ void InitUiSettings() {
 void InitDatabase() {
 	AyuDatabase::initialize();
 	Ayu::UnifiedHub::Manager::Instance().initialize();
+	Ayu::AccountHealth::SpamBotChecker::Instance().initialize();
 }
 
 void InitWorker() {

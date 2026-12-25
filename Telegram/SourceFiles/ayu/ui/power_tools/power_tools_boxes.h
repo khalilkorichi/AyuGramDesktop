@@ -16,6 +16,9 @@ namespace Ayu::PowerTools {
 
 void ShowQuickRepliesBox(not_null<Window::SessionController*> controller);
 void ShowAccountHealthBox(not_null<Window::SessionController*> controller);
+void ShowSingleAccountHealthBox(
+	not_null<Window::SessionController*> controller,
+	uint64 userId);
 void ShowStayOnlineScheduleBox(
 	not_null<Window::SessionController*> controller,
 	uint64 userId);

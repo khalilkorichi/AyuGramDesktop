@@ -22,6 +22,16 @@ struct Recipient {
 	bool alreadyMessaged = false;
 };
 
+struct TrackerItem {
+	uint64 accountUserId = 0;
+	uint64 targetUserId = 0;
+	QString name;
+	QString username;
+	QString status; // "queued", "sending", "sent", "skipped", "failed"
+	QString detail;
+	int timestamp = 0;
+};
+
 enum class JobState {
 	Idle,
 	Running,
@@ -65,11 +75,19 @@ public:
 	void resume();
 	void cancel();
 
+	void clearAndReset(uint64 accountUserId);
+	void removeHistoryEntry(uint64 accountUserId, uint64 targetUserId);
+	[[nodiscard]] std::vector<TrackerItem> trackerItemsFor(
+		uint64 accountUserId) const;
+
 	[[nodiscard]] StatusSnapshot snapshot() const {
 		return _status.current();
 	}
 	[[nodiscard]] rpl::producer<StatusSnapshot> statusValue() const {
 		return _status.value();
+	}
+	[[nodiscard]] rpl::producer<> historyChanged() const {
+		return _historyChanged.events();
 	}
 	[[nodiscard]] bool isActive() const;
 	[[nodiscard]] bool hadPeerFlood(uint64 accountUserId) const;
@@ -79,11 +97,19 @@ private:
 	void scheduleNext(int delaySec);
 	void processNext();
 	void publishStatus();
+	void recordOutcome(
+		uint64 accountId,
+		const Recipient &rec,
+		const QString &status,
+		const QString &detail,
+		bool persistToDb);
 	[[nodiscard]] int pickNextDelaySec() const;
 
 	base::Timer _timer;
 	uint64 _accountUserId = 0;
 	std::vector<Recipient> _recipients;
+	std::vector<TrackerItem> _campaignItems;
+	std::unordered_set<uint64> _dedupCache;
 	QString _messageTemplate;
 	int _minDelaySec = 15;
 	int _maxDelaySec = 30;
@@ -101,6 +127,7 @@ private:
 	QString _lastStatus;
 	std::unordered_set<uint64> _peerFloodAccounts;
 	rpl::variable<StatusSnapshot> _status;
+	rpl::event_stream<> _historyChanged;
 
 };
 

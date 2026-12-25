@@ -282,6 +282,8 @@ set(ayugram_files
         ayu/features/filters/filters_cache_controller.h
         ayu/features/filters/filters_utils.cpp
         ayu/features/filters/filters_utils.h
+        ayu/features/account_health/spambot_checker.cpp
+        ayu/features/account_health/spambot_checker.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
         ayu/features/bulk_send/bulk_send_manager.cpp

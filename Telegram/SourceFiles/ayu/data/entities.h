@@ -166,3 +166,26 @@ public:
 	std::string text;
 
 };
+
+class AccountHealthCache {
+public:
+	ID userId = 0;
+	int status = 0;
+	std::string summary;
+	std::string rawReply;
+	int checkedAt = 0;
+
+};
+
+class BulkSendRecord {
+public:
+	ID fakeId = 0;
+	ID accountUserId = 0;
+	ID targetUserId = 0;
+	std::string targetName;
+	std::string targetUsername;
+	std::string status;
+	std::string detail;
+	int sentDate = 0;
+
+};

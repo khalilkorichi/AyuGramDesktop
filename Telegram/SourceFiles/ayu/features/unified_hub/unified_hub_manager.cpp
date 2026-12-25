@@ -23,7 +23,7 @@
 namespace Ayu::UnifiedHub {
 namespace {
 
-constexpr auto kUnreadRefreshInterval = crl::time(1500);
+constexpr auto kUnreadRefreshInterval = crl::time(3500);
 
 const std::array<QColor, 8> kAccentPalette = {
 	QColor(0x3B, 0x82, 0xF6), // Blue
@@ -334,10 +334,19 @@ int Manager::accountUnreadCount(ID userId) const {
 }
 
 void Manager::refreshUnreadCount() {
-	if (!Core::IsAppLaunched()) {
+	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
 		return;
 	}
-	_unreadCount = totalUnreadCount();
+	if (_entries.empty()) {
+		if (_unreadCount.current() != 0) {
+			_unreadCount = 0;
+		}
+		return;
+	}
+	const auto next = totalUnreadCount();
+	if (_unreadCount.current() != next) {
+		_unreadCount = next;
+	}
 }
 
 } // namespace Ayu::UnifiedHub

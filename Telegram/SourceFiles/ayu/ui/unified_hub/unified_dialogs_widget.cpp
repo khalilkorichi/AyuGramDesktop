@@ -55,10 +55,11 @@
 namespace Ayu::UnifiedHub {
 namespace {
 
-constexpr auto kRowHeight = 74;
+constexpr auto kRowHeight = 66;
 constexpr auto kPhotoSize = 46;
 constexpr auto kRowPaddingX = 10;
-constexpr auto kRefreshInterval = crl::time(1500);
+constexpr auto kSearchBarHeight = 42;
+constexpr auto kRefreshInterval = crl::time(3500);
 
 [[nodiscard]] QString FormatShortTime(TimeId date) {
 	if (!date) {
@@ -79,7 +80,7 @@ class AddButton final : public Ui::AbstractButton {
 public:
 	explicit AddButton(QWidget *parent)
 	: AbstractButton(parent) {
-		resize(36, 36);
+		resize(34, 34);
 		setCursor(style::cur_pointer);
 	}
 
@@ -147,21 +148,23 @@ protected:
 		const auto right = 4 + _close->width() + 2 + _add->width() + 8;
 		const auto avail = std::max(0, width() - left - right);
 
+		const auto titleH = 20;
+		const auto subH = 16;
+		const auto topY = std::max(6, (height() - (titleH + subH)) / 2);
+
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
 		p.drawText(
-			QRect(left, 8, avail, 20),
+			QRect(left, topY, avail, titleH),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			st::semiboldFont->elided(u"Unified Hub"_q, avail));
 
 		p.setFont(st::dialogsDateFont);
 		p.setPen(st::windowSubTextFg);
 		p.drawText(
-			QRect(left, 28, avail, 18),
+			QRect(left, topY + titleH, avail, subH),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			st::dialogsDateFont->elided(_subtitle, avail));
-
-		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
 	}
 
 private:
@@ -243,6 +246,10 @@ public:
 		return _selectionChanged.events();
 	}
 
+	[[nodiscard]] int desiredHeight() const {
+		return _desiredHeight;
+	}
+
 protected:
 	void resizeEvent(QResizeEvent *e) override {
 		layoutPills();
@@ -264,14 +271,17 @@ protected:
 				? pill.accent
 				: hovered
 				? st::windowBgOver->c
-				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 32);
+				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 28);
 
-			p.setPen(Qt::NoPen);
+			p.setPen(active
+				? Qt::NoPen
+				: QPen(QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 60), 1.0));
 			p.setBrush(bg);
 			p.drawRoundedRect(pill.rect, 11, 11);
 
 			auto textLeft = pill.rect.left() + 8;
 			if (!active && pill.userId != 0) {
+				p.setPen(Qt::NoPen);
 				p.setBrush(pill.accent);
 				p.drawEllipse(textLeft, pill.rect.center().y() - 3, 6, 6);
 				textLeft += 10;
@@ -282,11 +292,13 @@ protected:
 				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
 				: pill.label;
 			p.drawText(
-				QRect(textLeft, pill.rect.top(), pill.rect.right() - textLeft - 6, pill.rect.height()),
+				QRect(textLeft, pill.rect.top(), std::max(0, pill.rect.right() - textLeft - 6), pill.rect.height()),
 				Qt::AlignVCenter | Qt::AlignLeft,
 				text);
 		}
-		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+		if (height() > 0) {
+			p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+		}
 	}
 
 	void mouseMoveEvent(QMouseEvent *e) override {
@@ -343,10 +355,10 @@ private:
 	void layoutPills() {
 		const auto padX = 10;
 		const auto gap = 6;
-		const auto pillH = 22;
+		const auto pillH = 23;
 		const auto maxW = std::max(width() - padX * 2, 120);
 		auto x = padX;
-		auto y = 6;
+		auto y = 4;
 		for (auto &pill : _pills) {
 			const auto text = pill.unread > 0
 				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
@@ -362,9 +374,9 @@ private:
 			pill.rect = QRect(x, y, w, pillH);
 			x += w + gap;
 		}
-		const auto targetHeight = _pills.size() <= 1 ? 0 : (y + pillH + 7);
-		if (height() != targetHeight) {
-			resize(width(), targetHeight);
+		_desiredHeight = (_pills.size() <= 1) ? 0 : (y + pillH + 7);
+		if (height() != _desiredHeight) {
+			resize(width(), _desiredHeight);
 		}
 	}
 
@@ -372,6 +384,7 @@ private:
 	ID _selectedUserId = 0;
 	QString _selectedCategory;
 	int _hovered = -1;
+	int _desiredHeight = 0;
 	rpl::event_stream<> _selectionChanged;
 
 };
@@ -513,7 +526,7 @@ protected:
 				? u"No chats added to Unified Hub yet.\nRight-click any chat or click below to pick chats."_q
 				: u"No unified chats match your filter."_q;
 			p.drawText(
-				QRect(16, 48, std::max(0, width() - 32), 60),
+				QRect(16, 42, std::max(0, width() - 32), 60),
 				Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
 				msg);
 			return;
@@ -536,11 +549,10 @@ protected:
 				&& row.peerId == activePeerId);
 			const auto isHovered = (i == _hovered);
 
-			if (isActive || isHovered) {
-				p.fillRect(rowRect, st::windowBgOver);
-			}
 			if (isActive) {
-				p.fillRect(0, y + 6, 3, kRowHeight - 12, row.accountColor);
+				p.fillRect(rowRect, st::dialogsBgActive);
+			} else if (isHovered) {
+				p.fillRect(rowRect, st::dialogsBgOver);
 			}
 
 			// Avatar
@@ -566,11 +578,13 @@ protected:
 					row.title.left(1).toUpper());
 			}
 
-			// Small account color dot at bottom-right of avatar
-			const auto dotSize = 12;
+			// Account color dot on bottom-right of avatar
+			const auto dotSize = 11;
 			const auto dotX = photoX + kPhotoSize - dotSize + 2;
 			const auto dotY = photoY + kPhotoSize - dotSize + 2;
-			p.setPen(QPen(st::windowBg->c, 2));
+			p.setPen(QPen(
+				isActive ? st::dialogsBgActive->c : st::windowBg->c,
+				2.0));
 			p.setBrush(row.accountColor);
 			p.drawEllipse(dotX, dotY, dotSize, dotSize);
 
@@ -578,104 +592,112 @@ protected:
 			const auto contentRight = width() - kRowPaddingX;
 			const auto contentWidth = std::max(0, contentRight - contentLeft);
 
-			// Line 1: Chat title + timestamp
-			const auto timeWidth = row.timeText.isEmpty()
-				? 0
-				: st::dialogsDateFont->width(row.timeText) + 8;
-			p.setFont(st::semiboldFont);
-			p.setPen(st::dialogsNameFg);
-			p.drawText(
-				QRect(contentLeft, y + 9, std::max(0, contentWidth - timeWidth), 20),
-				Qt::AlignVCenter | Qt::AlignLeft,
-				st::semiboldFont->elided(
-					row.title,
-					std::max(0, contentWidth - timeWidth)));
-
+			// ---- ROW 1: [Pin] Chat Title + [Account Pill] + Timestamp ----
+			auto rightEdge1 = contentRight;
 			if (!row.timeText.isEmpty()) {
 				p.setFont(st::dialogsDateFont);
-				p.setPen(st::windowSubTextFg);
+				const auto timeW = st::dialogsDateFont->width(row.timeText);
+				p.setPen(isActive ? st::dialogsDateFgActive : st::dialogsDateFg);
 				p.drawText(
-					QRect(contentRight - timeWidth, y + 9, timeWidth, 20),
+					QRect(rightEdge1 - timeW, y + 10, timeW, 20),
 					Qt::AlignVCenter | Qt::AlignRight,
 					row.timeText);
+				rightEdge1 -= timeW + 6;
 			}
 
-			// Line 2: Account attribution badge + unread badge
-			auto badgeWidth = 0;
+			// Compact account badge neatly aligned on top-right beside timestamp
+			p.setFont(st::dialogsDateFont);
+			const auto maxPillW = std::min(92, std::max(0, contentWidth / 3));
+			if (maxPillW >= 28) {
+				const auto pillText = st::dialogsDateFont->elided(
+					row.accountName,
+					std::max(0, maxPillW - 10));
+				const auto pillW = std::min(
+					st::dialogsDateFont->width(pillText) + 10,
+					maxPillW);
+				const auto pillRect = QRect(rightEdge1 - pillW, y + 11, pillW, 18);
+				p.setPen(Qt::NoPen);
+				p.setBrush(isActive
+					? QColor(255, 255, 255, 48)
+					: QColor(row.accountColor.red(), row.accountColor.green(), row.accountColor.blue(), 34));
+				p.drawRoundedRect(pillRect, 6, 6);
+				p.setPen(isActive ? Qt::white : row.accountColor);
+				p.drawText(pillRect, Qt::AlignCenter, pillText);
+				rightEdge1 -= pillW + 6;
+			}
+
+			const auto titleAvail = std::max(0, rightEdge1 - contentLeft);
+			const auto displayTitle = row.pinned
+				? (QString::fromUtf8("📌 ") + row.title)
+				: row.title;
+			p.setFont(st::semiboldFont);
+			p.setPen(isActive ? st::dialogsNameFgActive : st::dialogsNameFg);
+			p.drawText(
+				QRect(contentLeft, y + 10, titleAvail, 20),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::semiboldFont->elided(displayTitle, titleAvail));
+
+			// ---- ROW 2: Last message preview + [CRM Tag] + [Unread Badge] ----
+			auto rightEdge2 = contentRight;
 			if (row.unreadCount > 0) {
 				auto badgeStyle = Ui::UnreadBadgeStyle();
 				badgeStyle.font = st::mainMenuBadgeFont;
 				badgeStyle.size = st::mainMenuBadgeSize;
 				badgeStyle.sizeId = Ui::UnreadBadgeSize::MainMenu;
+				badgeStyle.active = isActive;
 				const auto countStr = Lang::FormatCountToShort(
 					row.unreadCount).string;
 				const auto badgeSize = Ui::CountUnreadBadgeSize(
 					countStr,
 					badgeStyle);
-				badgeWidth = badgeSize.width() + 8;
 				Ui::PaintUnreadBadge(
 					p,
 					countStr,
-					contentRight,
-					y + 34,
+					rightEdge2,
+					y + 36,
 					badgeStyle);
+				rightEdge2 -= badgeSize.width() + 6;
 			}
 
-			const auto pillAvail = std::max(0, contentWidth - badgeWidth);
-			p.setFont(st::dialogsDateFont);
-			const auto pillText = st::dialogsDateFont->elided(
-				row.accountName,
-				std::max(0, std::min(120, pillAvail - 14)));
-			const auto pillW = std::min(
-				st::dialogsDateFont->width(pillText) + 12,
-				pillAvail);
-			const auto pillRect = QRect(contentLeft, y + 31, pillW, 18);
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor(
-				row.accountColor.red(),
-				row.accountColor.green(),
-				row.accountColor.blue(),
-				38));
-			p.drawRoundedRect(pillRect, 6, 6);
-			p.setPen(row.accountColor);
-			p.drawText(pillRect, Qt::AlignCenter, pillText);
-
-			auto nextX = pillRect.right() + 5;
-			if (!row.crmTag.isEmpty() && nextX + 24 < contentLeft + pillAvail) {
-				const auto remW = contentLeft + pillAvail - nextX;
+			if (!row.crmTag.isEmpty() && rightEdge2 - contentLeft > 80) {
+				p.setFont(st::dialogsDateFont);
+				const auto maxTagW = std::min(88, (rightEdge2 - contentLeft) / 3);
 				const auto tagText = st::dialogsDateFont->elided(
 					row.crmTag,
-					std::max(0, remW - 12));
+					std::max(0, maxTagW - 10));
 				const auto tagW = std::min(
-					st::dialogsDateFont->width(tagText) + 12,
-					remW);
-				const auto tagRect = QRect(nextX, y + 31, tagW, 18);
+					st::dialogsDateFont->width(tagText) + 10,
+					maxTagW);
+				const auto tagRect = QRect(rightEdge2 - tagW, y + 36, tagW, 18);
 				const auto tagColor = QColor(0xF5, 0x9E, 0x0B);
 				p.setPen(Qt::NoPen);
-				p.setBrush(QColor(tagColor.red(), tagColor.green(), tagColor.blue(), 42));
+				p.setBrush(isActive
+					? QColor(255, 255, 255, 44)
+					: QColor(tagColor.red(), tagColor.green(), tagColor.blue(), 38));
 				p.drawRoundedRect(tagRect, 6, 6);
-				p.setPen(tagColor);
+				p.setPen(isActive ? Qt::white : tagColor);
 				p.drawText(tagRect, Qt::AlignCenter, tagText);
-				nextX = tagRect.right() + 5;
-			}
-			if (row.pinned && nextX + 18 < contentLeft + pillAvail) {
-				p.setPen(st::windowSubTextFg);
-				p.drawText(
-					QRect(nextX, y + 31, 20, 18),
-					Qt::AlignVCenter | Qt::AlignLeft,
-					QString::fromUtf8("📌"));
+				rightEdge2 -= tagW + 6;
 			}
 
-			// Line 3: Last message preview
+			const auto previewAvail = std::max(0, rightEdge2 - contentLeft);
 			p.setFont(st::dialogsTextFont);
-			p.setPen(st::dialogsTextFg);
-			const auto previewAvail = std::max(0, contentWidth - badgeWidth);
+			p.setPen(isActive ? st::dialogsTextFgActive : st::dialogsTextFg);
 			p.drawText(
-				QRect(contentLeft, y + 51, previewAvail, 18),
+				QRect(contentLeft, y + 36, previewAvail, 20),
 				Qt::AlignVCenter | Qt::AlignLeft,
 				st::dialogsTextFont->elided(
 					row.preview.isEmpty() ? u"Open chat"_q : row.preview,
 					previewAvail));
+
+			if (!isActive && i + 1 < int(_rows.size())) {
+				p.fillRect(
+					contentLeft,
+					y + kRowHeight - st::lineWidth,
+					std::max(0, width() - contentLeft),
+					st::lineWidth,
+					st::windowBgOver);
+			}
 		}
 	}
 
@@ -806,8 +828,8 @@ private:
 		const auto showEmptyBtn = _rows.empty() && _query.isEmpty();
 		_emptyAddButton->setVisible(showEmptyBtn);
 		const auto targetH = _rows.empty()
-			? 200
-			: int(_rows.size()) * kRowHeight + 12;
+			? 190
+			: int(_rows.size()) * kRowHeight + 8;
 		resize(width(), targetH);
 		updateEmptyButtonPosition();
 	}
@@ -816,7 +838,7 @@ private:
 		if (_emptyAddButton->isVisible()) {
 			_emptyAddButton->moveToLeft(
 				(width() - _emptyAddButton->width()) / 2,
-				124);
+				118);
 		}
 	}
 
@@ -848,13 +870,17 @@ SectionWidget::SectionWidget(
 , _topBar(this, controller)
 , _search(
 	this,
-	st::defaultInputField,
-	rpl::single(u"Filter unified chats..."_q))
+	st::dialogsFilter,
+	rpl::single(u"Search unified chats..."_q))
 , _accountFilter(this)
 , _scroll(this)
 , _list(_scroll->setOwnedWidget(
 	object_ptr<ListWidget>(_scroll.data(), controller)))
-, _refreshTimer([=] { refreshAll(); }) {
+, _refreshTimer([=] {
+	if (isVisible()) {
+		refreshAll();
+	}
+}) {
 	_search->changes(
 	) | rpl::on_next([=] {
 		_list->setFilter(
@@ -907,6 +933,7 @@ QPixmap SectionWidget::grabForShowAnimation(
 
 void SectionWidget::checkActivation() {
 	refreshAll();
+	updateControlsGeometry();
 }
 
 bool SectionWidget::floatPlayerHandleWheelEvent(QEvent *e) {
@@ -923,7 +950,15 @@ void SectionWidget::resizeEvent(QResizeEvent *e) {
 
 void SectionWidget::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
+	auto hq = PainterHighQualityEnabler(p);
 	p.fillRect(rect(), st::windowBg);
+
+	// Compact rounded search pill backdrop right under TopBar (zero dead vertical gap)
+	const auto pillTop = st::topBarHeight + 4;
+	const auto pillRect = QRect(10, pillTop, std::max(0, width() - 20), 34);
+	p.setPen(Qt::NoPen);
+	p.setBrush(st::windowBgOver);
+	p.drawRoundedRect(pillRect, 17, 17);
 }
 
 void SectionWidget::doSetInnerFocus() {
@@ -935,15 +970,19 @@ void SectionWidget::updateControlsGeometry() {
 	_topBar->setGeometryToLeft(0, 0, w, st::topBarHeight);
 
 	auto top = st::topBarHeight;
-	const auto searchPadX = 10;
-	const auto searchPadY = 6;
-	_search->resizeToWidth(std::max(0, w - searchPadX * 2));
-	_search->moveToLeft(searchPadX, top + searchPadY);
-	top += _search->height() + searchPadY * 2;
+	const auto pillTop = top + 4;
+	const auto pillH = 34;
+	_search->setGeometryToLeft(
+		22,
+		pillTop + std::max(0, (pillH - _search->height()) / 2),
+		std::max(0, w - 44),
+		_search->height());
+	top += kSearchBarHeight;
 
 	_accountFilter->resizeToWidth(w);
-	_accountFilter->moveToLeft(0, top);
-	top += _accountFilter->height();
+	const auto filterH = _accountFilter->desiredHeight();
+	_accountFilter->setGeometryToLeft(0, top, w, filterH);
+	top += filterH;
 
 	const auto scrollH = std::max(0, height() - top);
 	_scroll->setGeometryToLeft(0, top, w, scrollH);
@@ -959,7 +998,11 @@ void SectionWidget::refreshAll() {
 			QString::number(count),
 			Lang::FormatCountToShort(unread).string)
 		: u"%1 selected chats"_q.arg(count));
+	const auto oldFilterH = _accountFilter->desiredHeight();
 	_accountFilter->rebuild();
+	if (_accountFilter->desiredHeight() != oldFilterH) {
+		updateControlsGeometry();
+	}
 	_list->setFilter(
 		_accountFilter->selectedUserId(),
 		_accountFilter->selectedCategory(),

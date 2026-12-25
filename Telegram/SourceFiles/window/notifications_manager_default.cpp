@@ -46,6 +46,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h"
 
 #include <QtGui/QGuiApplication>
+#include <QtGui/QPainterPath>
 #include <QtGui/QScreen>
 #include <algorithm>
 #include <cmath>
@@ -146,30 +147,188 @@ void BoxBlurVertical(
 	}
 }
 
-void BlurImageRegion(QImage &img, const QRect &logicalRect, int radius) {
-	if (img.isNull() || radius < 1 || logicalRect.isEmpty()) {
+void BlurWholeImage(QImage &img, int radius) {
+	if (img.isNull() || radius < 1 || img.width() < 2 || img.height() < 2) {
 		return;
 	}
-	const auto dpr = img.devicePixelRatio();
-	const auto scaled = QRect(
+	const auto bounds = QRect(0, 0, img.width(), img.height());
+	const auto pxRadius = std::clamp(
+		radius,
+		1,
+		std::min(40, std::max(bounds.width(), bounds.height())));
+	auto tmp = QImage(img.size(), QImage::Format_ARGB32_Premultiplied);
+	tmp.setDevicePixelRatio(img.devicePixelRatio());
+	for (auto pass = 0; pass < 3; ++pass) {
+		BoxBlurHorizontal(img, tmp, bounds, pxRadius);
+		BoxBlurVertical(tmp, img, bounds, pxRadius);
+	}
+}
+
+void PaintBlurredAvatar(
+		QImage &target,
+		const QImage &source,
+		const QRect &logicalRect,
+		int radius,
+		const QColor &bgColor) {
+	if (source.isNull() || logicalRect.isEmpty()) {
+		return;
+	}
+	const auto dpr = source.devicePixelRatio();
+	const auto srcPx = QRect(
 		int(std::floor(logicalRect.x() * dpr)),
 		int(std::floor(logicalRect.y() * dpr)),
 		int(std::ceil(logicalRect.width() * dpr)),
-		int(std::ceil(logicalRect.height() * dpr)));
-	const auto bounds = QRect(0, 0, img.width(), img.height());
-	const auto clipped = scaled.intersected(bounds);
-	if (clipped.width() < 2 || clipped.height() < 2) {
+		int(std::ceil(logicalRect.height() * dpr))
+	).intersected(QRect(0, 0, source.width(), source.height()));
+	if (srcPx.width() < 4 || srcPx.height() < 4) {
 		return;
 	}
-	const auto pxRadius = std::clamp(
-		int(std::round(radius * dpr)),
-		1,
-		std::min(48, std::max(clipped.width(), clipped.height())));
-	auto tmp = img.copy();
-	for (auto pass = 0; pass < 3; ++pass) {
-		BoxBlurHorizontal(img, tmp, clipped, pxRadius);
-		BoxBlurVertical(tmp, img, clipped, pxRadius);
+
+	// Copy strictly the avatar square, blur it cleanly in isolation,
+	// then paint back clipped to a crisp antialiased circle so edges never distort.
+	auto avatarBuf = source.copy(srcPx).convertToFormat(
+		QImage::Format_ARGB32_Premultiplied);
+	avatarBuf.setDevicePixelRatio(dpr);
+	BlurWholeImage(avatarBuf, std::max(2, int(std::round(radius * 0.75 * dpr))));
+
+	Painter p(&target);
+	auto hq = PainterHighQualityEnabler(p);
+	p.fillRect(logicalRect, bgColor);
+
+	QPainterPath clip;
+	clip.addEllipse(QRectF(logicalRect).adjusted(0.5, 0.5, -0.5, -0.5));
+	p.setClipPath(clip);
+	p.drawImage(logicalRect, avatarBuf);
+	p.setClipping(false);
+
+	// Subtle crisp circular ring to keep avatar silhouette clean and refined.
+	auto ringColor = st::windowSubTextFg->c;
+	ringColor.setAlpha(42);
+	p.setPen(QPen(ringColor, 1.0));
+	p.setBrush(Qt::NoBrush);
+	p.drawEllipse(QRectF(logicalRect).adjusted(0.5, 0.5, -0.5, -0.5));
+}
+
+void PaintBlurredTextContent(
+		QImage &target,
+		const QImage &source,
+		const QRect &logicalRect,
+		int radius,
+		const QColor &bgColor,
+		const QColor &fgHint) {
+	if (source.isNull() || logicalRect.isEmpty()) {
+		return;
 	}
+	const auto dpr = source.devicePixelRatio();
+	const auto safeLogical = logicalRect.intersected(
+		QRect(
+			st::notifyBorderWidth + 2,
+			st::notifyBorderWidth + 2,
+			int(std::floor(source.width() / dpr)) - (st::notifyBorderWidth + 2) * 2,
+			int(std::floor(source.height() / dpr)) - (st::notifyBorderWidth + 2) * 2));
+	if (safeLogical.width() < 6 || safeLogical.height() < 6) {
+		return;
+	}
+
+	const auto srcPx = QRect(
+		int(std::floor(safeLogical.x() * dpr)),
+		int(std::floor(safeLogical.y() * dpr)),
+		int(std::ceil(safeLogical.width() * dpr)),
+		int(std::ceil(safeLogical.height() * dpr))
+	).intersected(QRect(0, 0, source.width(), source.height()));
+	if (srcPx.width() < 4 || srcPx.height() < 4) {
+		return;
+	}
+
+	// Extract ONLY foreground text ink relative to bgColor onto a padded transparent
+	// canvas, and detect the tight horizontal/vertical extent of actual text content.
+	const auto pad = std::clamp(int(std::round(radius * 0.65 * dpr)), 4, 18);
+	const auto bufW = srcPx.width() + pad * 2;
+	const auto bufH = srcPx.height() + pad * 2;
+	auto textLayer = QImage(bufW, bufH, QImage::Format_ARGB32_Premultiplied);
+	textLayer.fill(Qt::transparent);
+
+	const auto bgR = bgColor.red();
+	const auto bgG = bgColor.green();
+	const auto bgB = bgColor.blue();
+	auto minX = srcPx.width();
+	auto maxX = -1;
+	auto minY = srcPx.height();
+	auto maxY = -1;
+
+	for (auto y = 0; y < srcPx.height(); ++y) {
+		const auto *sline = reinterpret_cast<const QRgb*>(
+			source.constScanLine(srcPx.y() + y)) + srcPx.x();
+		auto *dline = reinterpret_cast<QRgb*>(
+			textLayer.scanLine(y + pad)) + pad;
+		for (auto x = 0; x < srcPx.width(); ++x) {
+			const auto px = sline[x];
+			const auto dr = std::abs(qRed(px) - bgR);
+			const auto dg = std::abs(qGreen(px) - bgG);
+			const auto db = std::abs(qBlue(px) - bgB);
+			const auto diff = std::max({ dr, dg, db });
+			if (diff > 10) {
+				if (x < minX) minX = x;
+				if (x > maxX) maxX = x;
+				if (y < minY) minY = y;
+				if (y > maxY) maxY = y;
+				const auto alpha = std::clamp((diff * 255) / 140, 0, 255);
+				const auto r = (qRed(px) * alpha) / 255;
+				const auto g = (qGreen(px) * alpha) / 255;
+				const auto b = (qBlue(px) * alpha) / 255;
+				dline[x] = qRgba(r, g, b, alpha);
+			}
+		}
+	}
+
+	if (maxX < minX || maxY < minY) {
+		return;
+	}
+
+	// Blur strictly the isolated transparent ink layer so zero hard box edges exist.
+	const auto blurPx = std::clamp(int(std::round(radius * 0.55 * dpr)), 2, 16);
+	BlurWholeImage(textLayer, blurPx);
+
+	// Tight logical pill around the actual ink bounds (keeps card borders untouched).
+	const auto pillLeft = safeLogical.x() + std::max(0, int(std::floor(minX / dpr)) - 2);
+	const auto pillTop = safeLogical.y() + std::max(0, int(std::floor(minY / dpr)) - 1);
+	const auto pillRight = safeLogical.x()
+		+ std::min(safeLogical.width(), int(std::ceil((maxX + 1) / dpr)) + 4);
+	const auto pillBottom = safeLogical.y()
+		+ std::min(safeLogical.height(), int(std::ceil((maxY + 1) / dpr)) + 2);
+	const auto pillRect = QRect(
+		pillLeft,
+		pillTop,
+		std::max(18, pillRight - pillLeft),
+		std::max(12, pillBottom - pillTop));
+
+	Painter p(&target);
+	auto hq = PainterHighQualityEnabler(p);
+
+	// Restore clean untouched notification background under the text area.
+	p.fillRect(safeLogical, bgColor);
+
+	// Clip strictly inside the rounded content pill so borders & close button stay crisp.
+	const auto cornerRadius = std::min(7.0, pillRect.height() * 0.42);
+	QPainterPath pillClip;
+	pillClip.addRoundedRect(QRectF(pillRect), cornerRadius, cornerRadius);
+	p.setClipPath(pillClip);
+
+	// Subtle frosted glass tint matching theme foreground without dark box artifacts.
+	auto frostBg = fgHint;
+	frostBg.setAlpha(24);
+	p.setPen(Qt::NoPen);
+	p.setBrush(frostBg);
+	p.drawRoundedRect(QRectF(pillRect), cornerRadius, cornerRadius);
+
+	// Draw the smoothly blurred ink texture centered inside the pill.
+	textLayer.setDevicePixelRatio(dpr);
+	const auto drawPos = QPointF(
+		safeLogical.x() - pad / dpr,
+		safeLogical.y() - pad / dpr);
+	p.setOpacity(0.88);
+	p.drawImage(drawPos, textLayer);
+	p.setOpacity(1.0);
 }
 
 [[nodiscard]] int NotifyWidth() {
@@ -1024,21 +1183,34 @@ void Notification::rebuildBlurredCache() {
 	}
 	auto blurred = _cache.copy();
 	const auto radius = settings.notificationBlurRadius();
+	const auto bgColor = st::notificationBg->c;
 	if (settings.notificationBlurAvatar()) {
 		const auto photoRect = style::rtlrect(
 			QRect(
 				st::notifyPhotoPos,
 				QSize(st::notifyPhotoSize, st::notifyPhotoSize)),
 			width());
-		BlurImageRegion(blurred, photoRect.adjusted(-2, -2, 2, 2), radius);
+		PaintBlurredAvatar(blurred, _cache, photoRect, radius, bgColor);
 	}
 	if (settings.notificationBlurName() && !_titleRect.isEmpty()) {
 		const auto titleRect = style::rtlrect(_titleRect, width());
-		BlurImageRegion(blurred, titleRect.adjusted(-3, -3, 3, 3), radius);
+		PaintBlurredTextContent(
+			blurred,
+			_cache,
+			titleRect,
+			radius,
+			bgColor,
+			st::dialogsNameFg->c);
 	}
 	if (settings.notificationBlurMessage() && !_textRect.isEmpty()) {
 		const auto textRect = style::rtlrect(_textRect, width());
-		BlurImageRegion(blurred, textRect.adjusted(-3, -3, 3, 3), radius);
+		PaintBlurredTextContent(
+			blurred,
+			_cache,
+			textRect,
+			radius,
+			bgColor,
+			st::dialogsTextFg->c);
 	}
 	_blurredCache = std::move(blurred);
 }
