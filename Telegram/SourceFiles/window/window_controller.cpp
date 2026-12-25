@@ -47,9 +47,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/ayu_state.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/ui/unified_hub/unified_dialogs_widget.h"
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "data/data_story.h"
+#include "mainwidget.h"
 
 
 namespace Window {
@@ -435,9 +438,97 @@ void Controller::setupMain(
 
 	_widget.setupMain(singlePeerShowAtMsgId, std::move(oldContentCache));
 
+	if (isPrimary() && _unifiedHubMode.current()) {
+		if (const auto main = _widget.sessionContent()) {
+			main->showFirstSection(
+				std::make_shared<Ayu::UnifiedHub::SectionMemento>(),
+				anim::type::instant);
+		}
+		if (_pendingUnifiedChat) {
+			const auto [targetUserId, targetPeerId] = *_pendingUnifiedChat;
+			if (static_cast<long long>(_sessionController->session().userId().bare)
+				== targetUserId) {
+				_pendingUnifiedChat.reset();
+				_sessionController->showPeerHistory(
+					targetPeerId,
+					Window::SectionShow(
+						Window::SectionShow::Way::ClearStack,
+						anim::type::instant));
+			}
+		}
+	}
+
 	if (const auto id = Ui::Emoji::NeedToSwitchBackToId()) {
 		Ui::Emoji::LoadAndSwitchTo(&_sessionController->session(), id);
 	}
+}
+
+void Controller::setUnifiedHubMode(bool enabled) {
+	if (!isPrimary()) {
+		return;
+	}
+	if (_unifiedHubMode.current() == enabled) {
+		if (enabled) {
+			if (const auto main = _widget.sessionContent()) {
+				if (!dynamic_cast<Ayu::UnifiedHub::SectionWidget*>(
+						main->firstSection())) {
+					main->showFirstSection(
+						std::make_shared<Ayu::UnifiedHub::SectionMemento>(),
+						anim::type::normal);
+				}
+			}
+		}
+		return;
+	}
+	_unifiedHubMode = enabled;
+	if (!enabled) {
+		_pendingUnifiedChat.reset();
+		if (const auto main = _widget.sessionContent()) {
+			if (dynamic_cast<Ayu::UnifiedHub::SectionWidget*>(
+					main->firstSection())) {
+				main->closeFirstSection(anim::type::normal);
+			}
+		}
+	} else {
+		if (const auto main = _widget.sessionContent()) {
+			main->showFirstSection(
+				std::make_shared<Ayu::UnifiedHub::SectionMemento>(),
+				anim::type::normal);
+		}
+	}
+	_widget.updateTitle();
+}
+
+void Controller::openUnifiedHub() {
+	setUnifiedHubMode(true);
+}
+
+void Controller::openUnifiedChat(long long accountUserId, PeerId peerId) {
+	if (!isPrimary() || !accountUserId || !peerId) {
+		return;
+	}
+	setUnifiedHubMode(true);
+
+	const auto currentSession = maybeSession();
+	if (currentSession
+		&& static_cast<long long>(currentSession->userId().bare) == accountUserId) {
+		_pendingUnifiedChat.reset();
+		if (_sessionController) {
+			_sessionController->showPeerHistory(
+				peerId,
+				Window::SectionShow(Window::SectionShow::Way::ClearStack));
+		}
+		return;
+	}
+
+	const auto targetAccount = Ayu::UnifiedHub::Manager::Instance().resolveAccount(
+		accountUserId);
+	if (!targetAccount) {
+		showToast(u"Account is not currently logged in."_q);
+		return;
+	}
+	_pendingUnifiedChat = std::make_pair(accountUserId, peerId);
+	Core::App().domain().maybeActivate(targetAccount);
 }
 
 void Controller::showSettings() {

@@ -1,0 +1,855 @@
+// This is the source code of AyuGram for Desktop.
+//
+// We do not and cannot prevent the use of our code,
+// but be respectful and credit the original author.
+//
+// Copyright @Radolyn, 2026
+#include "ayu/ui/unified_hub/unified_dialogs_widget.h"
+
+#include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/ui/unified_hub/unified_hub_box.h"
+#include "base/unique_qptr.h"
+#include "base/unixtime.h"
+#include "core/application.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/menu/menu_add_action_callback_factory.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
+#include "ui/unread_badge_paint.h"
+#include "ui/userpic_view.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
+
+#include "styles/style_boxes.h"
+#include "styles/style_chat.h"
+#include "styles/style_dialogs.h"
+#include "styles/style_info.h"
+#include "styles/style_layers.h"
+#include "styles/style_menu_icons.h"
+#include "styles/style_settings.h"
+#include "styles/style_widgets.h"
+#include "styles/style_window.h"
+
+#include <QtCore/QDateTime>
+#include <QtGui/QContextMenuEvent>
+#include <QtGui/QCursor>
+#include <QtGui/QMouseEvent>
+#include <QtGui/QPen>
+#include <algorithm>
+#include <map>
+
+namespace Ayu::UnifiedHub {
+namespace {
+
+constexpr auto kRowHeight = 74;
+constexpr auto kPhotoSize = 46;
+constexpr auto kRowPaddingX = 10;
+constexpr auto kRefreshInterval = crl::time(1500);
+
+[[nodiscard]] QString FormatShortTime(TimeId date) {
+	if (!date) {
+		return QString();
+	}
+	const auto dt = base::unixtime::parse(date);
+	const auto today = QDate::currentDate();
+	if (dt.date() == today) {
+		return dt.toString(u"HH:mm"_q);
+	}
+	if (dt.date().year() == today.year()) {
+		return dt.toString(u"dd MMM"_q);
+	}
+	return dt.toString(u"dd.MM.yy"_q);
+}
+
+class AddButton final : public Ui::AbstractButton {
+public:
+	explicit AddButton(QWidget *parent)
+	: AbstractButton(parent) {
+		resize(36, 36);
+		setCursor(style::cur_pointer);
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		if (isOver()) {
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::windowBgOver);
+			p.drawEllipse(rect().adjusted(2, 2, -2, -2));
+		}
+		st::settingsIconAdd.paintInCenter(p, rect());
+	}
+
+};
+
+} // namespace
+
+class SectionWidget::TopBar final : public Ui::RpWidget {
+public:
+	TopBar(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
+	: RpWidget(parent)
+	, _controller(controller)
+	, _menu(this, st::dialogsMenuToggle)
+	, _add(this)
+	, _close(this, st::topBarCloseChoose) {
+		resize(width(), st::topBarHeight);
+
+		_menu->setClickedCallback([=] {
+			_controller->widget()->showMainMenu();
+		});
+		_add->setClickedCallback([=] {
+			ShowUnifiedHubBox(_controller);
+		});
+		_close->setClickedCallback([=] {
+			_controller->window().setUnifiedHubMode(false);
+		});
+	}
+
+	void setSubtitle(const QString &text) {
+		if (_subtitle != text) {
+			_subtitle = text;
+			update();
+		}
+	}
+
+protected:
+	void resizeEvent(QResizeEvent *e) override {
+		const auto h = height();
+		_menu->moveToLeft(6, (h - _menu->height()) / 2);
+		_close->moveToRight(4, (h - _close->height()) / 2);
+		_add->moveToRight(
+			4 + _close->width() + 2,
+			(h - _add->height()) / 2);
+	}
+
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		p.fillRect(rect(), st::windowBg);
+
+		const auto left = 6 + _menu->width() + 6;
+		const auto right = 4 + _close->width() + 2 + _add->width() + 8;
+		const auto avail = std::max(0, width() - left - right);
+
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		p.drawText(
+			QRect(left, 8, avail, 20),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::semiboldFont->elided(u"Unified Hub"_q, avail));
+
+		p.setFont(st::dialogsDateFont);
+		p.setPen(st::windowSubTextFg);
+		p.drawText(
+			QRect(left, 28, avail, 18),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::dialogsDateFont->elided(_subtitle, avail));
+
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+private:
+	const not_null<Window::SessionController*> _controller;
+	object_ptr<Ui::IconButton> _menu;
+	object_ptr<AddButton> _add;
+	object_ptr<Ui::IconButton> _close;
+	QString _subtitle;
+
+};
+
+class SectionWidget::AccountFilterBar final : public Ui::RpWidget {
+public:
+	explicit AccountFilterBar(QWidget *parent)
+	: RpWidget(parent) {
+		setMouseTracking(true);
+	}
+
+	void rebuild() {
+		_pills.clear();
+		auto &manager = Manager::Instance();
+		const auto &entries = manager.entries();
+
+		_pills.push_back(Pill{
+			.userId = 0,
+			.label = u"All"_q,
+			.accent = st::windowBgActive->c,
+			.unread = manager.totalUnreadCount(),
+		});
+
+		std::vector<ID> seen;
+		for (const auto &entry : entries) {
+			if (std::find(seen.begin(), seen.end(), entry.userId) == seen.end()) {
+				seen.push_back(entry.userId);
+				_pills.push_back(Pill{
+					.userId = entry.userId,
+					.label = manager.accountDisplayName(entry.userId),
+					.accent = manager.accountAccentColor(entry.userId, entry.customColor),
+					.unread = manager.accountUnreadCount(entry.userId),
+				});
+			}
+		}
+
+		if (_selectedUserId != 0
+			&& std::find(seen.begin(), seen.end(), _selectedUserId) == seen.end()) {
+			_selectedUserId = 0;
+			_selectionChanged.fire(0);
+		}
+
+		layoutPills();
+		update();
+	}
+
+	[[nodiscard]] ID selectedUserId() const {
+		return _selectedUserId;
+	}
+
+	[[nodiscard]] rpl::producer<ID> selectionChanged() const {
+		return _selectionChanged.events();
+	}
+
+protected:
+	void resizeEvent(QResizeEvent *e) override {
+		layoutPills();
+	}
+
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::windowBg);
+
+		p.setFont(st::dialogsDateFont);
+		for (auto i = 0; i < int(_pills.size()); ++i) {
+			const auto &pill = _pills[i];
+			const auto active = (pill.userId == _selectedUserId);
+			const auto hovered = (i == _hovered);
+
+			QColor bg = active
+				? pill.accent
+				: hovered
+				? st::windowBgOver->c
+				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 32);
+
+			p.setPen(Qt::NoPen);
+			p.setBrush(bg);
+			p.drawRoundedRect(pill.rect, 11, 11);
+
+			auto textLeft = pill.rect.left() + 8;
+			if (!active && pill.userId != 0) {
+				p.setBrush(pill.accent);
+				p.drawEllipse(textLeft, pill.rect.center().y() - 3, 6, 6);
+				textLeft += 10;
+			}
+
+			p.setPen(active ? Qt::white : st::windowFg->c);
+			const auto text = pill.unread > 0
+				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
+				: pill.label;
+			p.drawText(
+				QRect(textLeft, pill.rect.top(), pill.rect.right() - textLeft - 6, pill.rect.height()),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				text);
+		}
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		auto found = -1;
+		for (auto i = 0; i < int(_pills.size()); ++i) {
+			if (_pills[i].rect.contains(e->pos())) {
+				found = i;
+				break;
+			}
+		}
+		if (_hovered != found) {
+			_hovered = found;
+			setCursor(_hovered >= 0 ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *e) override {
+		if (_hovered >= 0) {
+			_hovered = -1;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) {
+			return;
+		}
+		for (const auto &pill : _pills) {
+			if (pill.rect.contains(e->pos())) {
+				if (_selectedUserId != pill.userId) {
+					_selectedUserId = pill.userId;
+					_selectionChanged.fire(_selectedUserId);
+					update();
+				}
+				return;
+			}
+		}
+	}
+
+private:
+	struct Pill {
+		ID userId = 0;
+		QString label;
+		QColor accent;
+		int unread = 0;
+		QRect rect;
+	};
+
+	void layoutPills() {
+		const auto padX = 10;
+		const auto gap = 6;
+		const auto pillH = 22;
+		const auto maxW = std::max(width() - padX * 2, 120);
+		auto x = padX;
+		auto y = 6;
+		for (auto &pill : _pills) {
+			const auto text = pill.unread > 0
+				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
+				: pill.label;
+			const auto extraDot = (pill.userId != 0) ? 10 : 0;
+			const auto w = std::min(
+				st::dialogsDateFont->width(text) + 18 + extraDot,
+				maxW);
+			if (x > padX && x + w > width() - padX) {
+				x = padX;
+				y += pillH + gap;
+			}
+			pill.rect = QRect(x, y, w, pillH);
+			x += w + gap;
+		}
+		const auto targetHeight = _pills.size() <= 1 ? 0 : (y + pillH + 7);
+		if (height() != targetHeight) {
+			resize(width(), targetHeight);
+		}
+	}
+
+	std::vector<Pill> _pills;
+	ID _selectedUserId = 0;
+	int _hovered = -1;
+	rpl::event_stream<ID> _selectionChanged;
+
+};
+
+class SectionWidget::ListWidget final : public Ui::RpWidget {
+public:
+	ListWidget(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller)
+	: RpWidget(parent)
+	, _controller(controller)
+	, _emptyAddButton(
+		this,
+		rpl::single(u"Select Chats to Add"_q),
+		st::defaultActiveButton) {
+		setMouseTracking(true);
+		_emptyAddButton->setClickedCallback([=] {
+			ShowUnifiedHubBox(_controller);
+		});
+		_emptyAddButton->hide();
+	}
+
+	void setFilter(ID userId, const QString &query) {
+		_filterUserId = userId;
+		_query = query.trimmed().toLower();
+		rebuild();
+	}
+
+	void rebuild() {
+		auto &manager = Manager::Instance();
+		const auto &entries = manager.entries();
+
+		std::map<std::pair<ID, ID>, Ui::PeerUserpicView> oldViews;
+		for (auto &row : _rows) {
+			oldViews.emplace(
+				std::make_pair(row.userId, row.rawPeerId),
+				std::move(row.userpic));
+		}
+		_rows.clear();
+
+		for (const auto &entry : entries) {
+			if (_filterUserId && entry.userId != _filterUserId) {
+				continue;
+			}
+			const auto peerId = PeerIdFromRaw(entry.peerId);
+			const auto peer = manager.resolvePeer(entry.userId, peerId);
+			const auto history = manager.resolveHistory(entry.userId, peerId);
+			const auto accountName = manager.accountDisplayName(entry.userId);
+			const auto title = peer
+				? peer->name()
+				: u"Chat #%1"_q.arg(entry.peerId);
+
+			if (!_query.isEmpty()
+				&& !title.toLower().contains(_query)
+				&& !accountName.toLower().contains(_query)) {
+				continue;
+			}
+
+			QString preview;
+			TimeId lastDate = 0;
+			int unread = 0;
+			if (history) {
+				unread = std::max(0, history->unreadCount());
+				if (const auto last = history->chatListMessage()) {
+					preview = last->notificationText().text;
+					preview.replace('\n', ' ');
+					lastDate = last->date();
+				}
+			}
+
+			Row row;
+			row.userId = entry.userId;
+			row.rawPeerId = entry.peerId;
+			row.peerId = peerId;
+			row.title = title;
+			row.accountName = accountName;
+			row.accountColor = manager.accountAccentColor(
+				entry.userId,
+				entry.customColor);
+			row.preview = preview;
+			row.timeText = FormatShortTime(lastDate);
+			row.unreadCount = unread;
+
+			if (const auto it = oldViews.find({ entry.userId, entry.peerId });
+				it != oldViews.end()) {
+				row.userpic = std::move(it->second);
+			}
+			_rows.push_back(std::move(row));
+		}
+
+		if (_hovered >= int(_rows.size())) {
+			_hovered = -1;
+		}
+		updateLayoutHeight();
+		update();
+	}
+
+protected:
+	void resizeEvent(QResizeEvent *e) override {
+		updateEmptyButtonPosition();
+	}
+
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::windowBg);
+
+		if (_rows.empty()) {
+			p.setFont(st::normalFont);
+			p.setPen(st::windowSubTextFg);
+			const auto msg = _query.isEmpty()
+				? u"No chats added to Unified Hub yet.\nRight-click any chat or click below to pick chats."_q
+				: u"No unified chats match your filter."_q;
+			p.drawText(
+				QRect(16, 48, std::max(0, width() - 32), 60),
+				Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+				msg);
+			return;
+		}
+
+		auto &manager = Manager::Instance();
+		const auto activeUserId = static_cast<ID>(
+			_controller->session().userId().bare);
+		const auto activePeer = _controller->activeChatCurrent().peer();
+		const auto activePeerId = activePeer ? activePeer->id : PeerId(0);
+
+		for (auto i = 0; i < int(_rows.size()); ++i) {
+			const auto y = i * kRowHeight;
+			const auto rowRect = QRect(0, y, width(), kRowHeight);
+			if (!e->rect().intersects(rowRect)) {
+				continue;
+			}
+			auto &row = _rows[i];
+			const auto isActive = (row.userId == activeUserId
+				&& row.peerId == activePeerId);
+			const auto isHovered = (i == _hovered);
+
+			if (isActive || isHovered) {
+				p.fillRect(rowRect, st::windowBgOver);
+			}
+			if (isActive) {
+				p.fillRect(0, y + 6, 3, kRowHeight - 12, row.accountColor);
+			}
+
+			// Avatar
+			const auto photoX = kRowPaddingX;
+			const auto photoY = y + (kRowHeight - kPhotoSize) / 2;
+			if (const auto peer = manager.resolvePeer(row.userId, row.peerId)) {
+				peer->paintUserpicLeft(
+					p,
+					row.userpic,
+					photoX,
+					photoY,
+					width(),
+					kPhotoSize);
+			} else {
+				p.setPen(Qt::NoPen);
+				p.setBrush(row.accountColor);
+				p.drawEllipse(photoX, photoY, kPhotoSize, kPhotoSize);
+				p.setPen(Qt::white);
+				p.setFont(st::semiboldFont);
+				p.drawText(
+					QRect(photoX, photoY, kPhotoSize, kPhotoSize),
+					Qt::AlignCenter,
+					row.title.left(1).toUpper());
+			}
+
+			// Small account color dot at bottom-right of avatar
+			const auto dotSize = 12;
+			const auto dotX = photoX + kPhotoSize - dotSize + 2;
+			const auto dotY = photoY + kPhotoSize - dotSize + 2;
+			p.setPen(QPen(st::windowBg->c, 2));
+			p.setBrush(row.accountColor);
+			p.drawEllipse(dotX, dotY, dotSize, dotSize);
+
+			const auto contentLeft = photoX + kPhotoSize + 10;
+			const auto contentRight = width() - kRowPaddingX;
+			const auto contentWidth = std::max(0, contentRight - contentLeft);
+
+			// Line 1: Chat title + timestamp
+			const auto timeWidth = row.timeText.isEmpty()
+				? 0
+				: st::dialogsDateFont->width(row.timeText) + 8;
+			p.setFont(st::semiboldFont);
+			p.setPen(st::dialogsNameFg);
+			p.drawText(
+				QRect(contentLeft, y + 9, std::max(0, contentWidth - timeWidth), 20),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::semiboldFont->elided(
+					row.title,
+					std::max(0, contentWidth - timeWidth)));
+
+			if (!row.timeText.isEmpty()) {
+				p.setFont(st::dialogsDateFont);
+				p.setPen(st::windowSubTextFg);
+				p.drawText(
+					QRect(contentRight - timeWidth, y + 9, timeWidth, 20),
+					Qt::AlignVCenter | Qt::AlignRight,
+					row.timeText);
+			}
+
+			// Line 2: Account attribution badge + unread badge
+			auto badgeWidth = 0;
+			if (row.unreadCount > 0) {
+				auto badgeStyle = Ui::UnreadBadgeStyle();
+				badgeStyle.font = st::mainMenuBadgeFont;
+				badgeStyle.size = st::mainMenuBadgeSize;
+				badgeStyle.sizeId = Ui::UnreadBadgeSize::MainMenu;
+				const auto countStr = Lang::FormatCountToShort(
+					row.unreadCount).string;
+				const auto badgeSize = Ui::CountUnreadBadgeSize(
+					countStr,
+					badgeStyle);
+				badgeWidth = badgeSize.width() + 8;
+				Ui::PaintUnreadBadge(
+					p,
+					countStr,
+					contentRight,
+					y + 34,
+					badgeStyle);
+			}
+
+			const auto pillAvail = std::max(0, contentWidth - badgeWidth);
+			p.setFont(st::dialogsDateFont);
+			const auto pillText = st::dialogsDateFont->elided(
+				row.accountName,
+				std::max(0, pillAvail - 14));
+			const auto pillW = std::min(
+				st::dialogsDateFont->width(pillText) + 12,
+				pillAvail);
+			const auto pillRect = QRect(contentLeft, y + 31, pillW, 18);
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(
+				row.accountColor.red(),
+				row.accountColor.green(),
+				row.accountColor.blue(),
+				38));
+			p.drawRoundedRect(pillRect, 6, 6);
+			p.setPen(row.accountColor);
+			p.drawText(pillRect, Qt::AlignCenter, pillText);
+
+			// Line 3: Last message preview
+			p.setFont(st::dialogsTextFont);
+			p.setPen(st::dialogsTextFg);
+			const auto previewAvail = std::max(0, contentWidth - badgeWidth);
+			p.drawText(
+				QRect(contentLeft, y + 51, previewAvail, 18),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsTextFont->elided(
+					row.preview.isEmpty() ? u"Open chat"_q : row.preview,
+					previewAvail));
+		}
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		const auto idx = rowAt(e->pos().y());
+		if (_hovered != idx) {
+			_hovered = idx;
+			setCursor(_hovered >= 0 ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *e) override {
+		if (_hovered >= 0) {
+			_hovered = -1;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) {
+			return;
+		}
+		const auto idx = rowAt(e->pos().y());
+		if (idx < 0 || idx >= int(_rows.size())) {
+			return;
+		}
+		const auto &row = _rows[idx];
+		_controller->window().openUnifiedChat(row.userId, row.peerId);
+	}
+
+	void contextMenuEvent(QContextMenuEvent *e) override {
+		const auto idx = rowAt(e->pos().y());
+		if (idx < 0 || idx >= int(_rows.size())) {
+			return;
+		}
+		const auto userId = _rows[idx].userId;
+		const auto peerId = _rows[idx].peerId;
+		const auto accountName = _rows[idx].accountName;
+
+		_menu = base::make_unique_q<Ui::PopupMenu>(
+			this,
+			st::popupMenuExpandedSeparator);
+		const auto addAction = Ui::Menu::CreateAddActionCallback(_menu.get());
+		addAction(u"Open Chat"_q, [=] {
+			_controller->window().openUnifiedChat(userId, peerId);
+		}, &st::menuIconProfile);
+
+		if (idx > 0) {
+			addAction(u"Move Up"_q, [=] {
+				Manager::Instance().moveChat(userId, peerId, -1);
+			}, &st::menuIconPin);
+		}
+		if (idx + 1 < int(_rows.size())) {
+			addAction(u"Move Down"_q, [=] {
+				Manager::Instance().moveChat(userId, peerId, 1);
+			}, &st::menuIconUnpin);
+		}
+		addAction(u"Switch to %1"_q.arg(accountName), [=] {
+			_controller->window().setUnifiedHubMode(false);
+			if (const auto account = Manager::Instance().resolveAccount(userId)) {
+				Core::App().domain().maybeActivate(account);
+			}
+		}, &st::menuIconSettings);
+		addAction({
+			.text = u"Remove from Unified Hub"_q,
+			.handler = [=] {
+				Manager::Instance().removeChat(userId, peerId);
+			},
+			.icon = &st::menuIconDelete,
+			.isAttention = true,
+		});
+		_menu->popup(e->globalPos());
+	}
+
+private:
+	struct Row {
+		ID userId = 0;
+		ID rawPeerId = 0;
+		PeerId peerId = 0;
+		QString title;
+		QString accountName;
+		QColor accountColor;
+		QString preview;
+		QString timeText;
+		int unreadCount = 0;
+		mutable Ui::PeerUserpicView userpic;
+	};
+
+	[[nodiscard]] int rowAt(int y) const {
+		if (y < 0 || _rows.empty()) {
+			return -1;
+		}
+		const auto idx = y / kRowHeight;
+		return (idx >= 0 && idx < int(_rows.size())) ? idx : -1;
+	}
+
+	void updateLayoutHeight() {
+		const auto showEmptyBtn = _rows.empty() && _query.isEmpty();
+		_emptyAddButton->setVisible(showEmptyBtn);
+		const auto targetH = _rows.empty()
+			? 200
+			: int(_rows.size()) * kRowHeight + 12;
+		resize(width(), targetH);
+		updateEmptyButtonPosition();
+	}
+
+	void updateEmptyButtonPosition() {
+		if (_emptyAddButton->isVisible()) {
+			_emptyAddButton->moveToLeft(
+				(width() - _emptyAddButton->width()) / 2,
+				124);
+		}
+	}
+
+	const not_null<Window::SessionController*> _controller;
+	object_ptr<Ui::RoundButton> _emptyAddButton;
+	base::unique_qptr<Ui::PopupMenu> _menu;
+	std::vector<Row> _rows;
+	ID _filterUserId = 0;
+	QString _query;
+	int _hovered = -1;
+
+};
+
+object_ptr<Window::SectionWidget> SectionMemento::createWidget(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		Window::Column column,
+		const QRect &geometry) {
+	auto result = object_ptr<SectionWidget>(parent, controller);
+	result->setGeometry(geometry);
+	return result;
+}
+
+SectionWidget::SectionWidget(
+	QWidget *parent,
+	not_null<Window::SessionController*> controller)
+: Window::SectionWidget(parent, controller)
+, _topBar(this, controller)
+, _search(
+	this,
+	st::defaultInputField,
+	rpl::single(u"Filter unified chats..."_q))
+, _accountFilter(this)
+, _scroll(this)
+, _list(_scroll->setOwnedWidget(
+	object_ptr<ListWidget>(_scroll.data(), controller)))
+, _refreshTimer([=] { refreshAll(); }) {
+	_search->changes(
+	) | rpl::on_next([=] {
+		_list->setFilter(
+			_accountFilter->selectedUserId(),
+			_search->getLastText());
+	}, lifetime());
+
+	_accountFilter->selectionChanged(
+	) | rpl::on_next([=](ID userId) {
+		_list->setFilter(userId, _search->getLastText());
+		updateControlsGeometry();
+	}, lifetime());
+
+	Manager::Instance().changes(
+	) | rpl::on_next([=] {
+		refreshAll();
+		updateControlsGeometry();
+	}, lifetime());
+
+	controller->activeChatChanges(
+	) | rpl::on_next([=] {
+		_list->update();
+	}, lifetime());
+
+	refreshAll();
+	_refreshTimer.callEach(kRefreshInterval);
+}
+
+SectionWidget::~SectionWidget() = default;
+
+bool SectionWidget::showInternal(
+		not_null<Window::SectionMemento*> memento,
+		const Window::SectionShow &params) {
+	return (dynamic_cast<SectionMemento*>(memento.get()) != nullptr);
+}
+
+bool SectionWidget::showBackInternal() {
+	controller()->window().setUnifiedHubMode(false);
+	return true;
+}
+
+QPixmap SectionWidget::grabForShowAnimation(
+		const Window::SectionSlideParams &params) {
+	return Ui::GrabWidget(this);
+}
+
+void SectionWidget::checkActivation() {
+	refreshAll();
+}
+
+bool SectionWidget::floatPlayerHandleWheelEvent(QEvent *e) {
+	return _scroll->viewportEvent(e);
+}
+
+QRect SectionWidget::floatPlayerAvailableRect() {
+	return mapToGlobal(_scroll->geometry());
+}
+
+void SectionWidget::resizeEvent(QResizeEvent *e) {
+	updateControlsGeometry();
+}
+
+void SectionWidget::paintEvent(QPaintEvent *e) {
+	auto p = Painter(this);
+	p.fillRect(rect(), st::windowBg);
+}
+
+void SectionWidget::doSetInnerFocus() {
+	_search->setFocusFast();
+}
+
+void SectionWidget::updateControlsGeometry() {
+	const auto w = width();
+	_topBar->setGeometryToLeft(0, 0, w, st::topBarHeight);
+
+	auto top = st::topBarHeight;
+	const auto searchPadX = 10;
+	const auto searchPadY = 6;
+	_search->resizeToWidth(std::max(0, w - searchPadX * 2));
+	_search->moveToLeft(searchPadX, top + searchPadY);
+	top += _search->height() + searchPadY * 2;
+
+	_accountFilter->resizeToWidth(w);
+	_accountFilter->moveToLeft(0, top);
+	top += _accountFilter->height();
+
+	const auto scrollH = std::max(0, height() - top);
+	_scroll->setGeometryToLeft(0, top, w, scrollH);
+	_list->resizeToWidth(w);
+}
+
+void SectionWidget::refreshAll() {
+	auto &manager = Manager::Instance();
+	const auto count = int(manager.entries().size());
+	const auto unread = manager.totalUnreadCount();
+	_topBar->setSubtitle(unread > 0
+		? u"%1 chats · %2 unread"_q.arg(
+			QString::number(count),
+			Lang::FormatCountToShort(unread).string)
+		: u"%1 selected chats"_q.arg(count));
+	_accountFilter->rebuild();
+	_list->setFilter(
+		_accountFilter->selectedUserId(),
+		_search->getLastText());
+}
+
+} // namespace Ayu::UnifiedHub

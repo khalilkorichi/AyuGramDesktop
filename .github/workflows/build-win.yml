@@ -1,0 +1,177 @@
+name: Build Windows x64 (AyuGram Unified)
+
+on:
+  push:
+    branches:
+      - unified-hub
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'changelog.txt'
+      - 'LEGAL'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      build_config:
+        description: 'Build configuration'
+        required: true
+        default: 'Debug'
+        type: choice
+        options:
+          - Debug
+          - Release
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 (${{ github.event.inputs.build_config || 'Debug' }})
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    env:
+      BUILD_CONFIG: ${{ github.event.inputs.build_config || 'Debug' }}
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Free up disk space
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Get repository name
+        shell: bash
+        run: echo "REPO_NAME=${GITHUB_REPOSITORY##*/}" >> $GITHUB_ENV
+
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+
+      - name: Configure SDK and cache key
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake || true
+
+          echo "$(sha256sum $TBUILD/$REPO_NAME/$PREPARE_PATH | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "$BUILD_CONFIG" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+
+          git config --global user.email "builder@ayugram.local"
+          git config --global user.name "AyuGram Unified Builder"
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Initialize MSVC x64 environment
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: Configure NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Cache ThirdParty tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.OS }}-${{ runner.arch }}-third-party-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.OS }}-${{ runner.arch }}-third-party-
+
+      - name: Cache Win64 Libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.OS }}-x64-libs-${{ env.CACHE_KEY }}
+          restore-keys: ${{ runner.OS }}-x64-libs-
+
+      - name: Prepare dependencies
+        run: |
+          set CARGO_INCREMENTAL=0
+          if "%BUILD_CONFIG%"=="Release" (
+            %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
+          ) else (
+            %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+          )
+
+      - name: Prune intermediate library build files
+        shell: bash
+        run: |
+          if [ -f "$TBUILD/$REPO_NAME/Telegram/build/libraries_prune.sh" ]; then
+            bash "$TBUILD/$REPO_NAME/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+          fi
+
+      - name: Configure and build AyuGramUnified
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+
+          call configure.bat ^
+          x64 ^
+          -D TDESKTOP_API_ID=2040 ^
+          -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
+          -D CMAKE_CONFIGURATION_TYPES=%BUILD_CONFIG% ^
+          -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
+
+          cmake --build ..\out --config %BUILD_CONFIG% --target Telegram --parallel
+
+      - name: Package portable isolated build
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:TBUILD "$env:REPO_NAME\out\$env:BUILD_CONFIG"
+          $artDir = Join-Path $env:GITHUB_WORKSPACE "artifact"
+          New-Item -ItemType Directory -Path $artDir -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $artDir "TelegramForcePortable") -Force | Out-Null
+
+          $exe = Get-ChildItem -Path $outDir -Filter "AyuGramUnified.exe" -ErrorAction SilentlyContinue
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path $outDir -Filter "*.exe" | Where-Object { $_.Name -ne "Updater.exe" } | Select-Object -First 1
+          }
+          if (-not $exe) {
+            Write-Error "Built executable not found in $outDir"
+            Get-ChildItem $outDir
+            exit 1
+          }
+          Copy-Item -Path $exe.FullName -Destination $artDir -Force
+          @"
+          AyuGram Unified (Standalone Portable Copy)
+          ==========================================
+          1. Extract this folder anywhere (e.g., D:\Apps\AyuGramUnified).
+          2. Keep the empty 'TelegramForcePortable' folder next to AyuGramUnified.exe.
+             All session data (tdata + ayudata.db) stays strictly inside TelegramForcePortable\tdata.
+          3. Your official AyuGram installation (e.g., D:\Apps\AyuGram) is NEVER touched,
+             and both apps can run simultaneously side-by-side.
+          "@ | Set-Content -Path (Join-Path $artDir "README-PORTABLE.txt") -Encoding UTF8
+
+      - name: Upload AyuGramUnified portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGramUnified-win64-${{ env.BUILD_CONFIG }}
+          path: artifact\
+          retention-days: 14

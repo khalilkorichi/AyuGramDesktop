@@ -76,7 +76,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QBuffer>
 
 // AyuGram includes
+#include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/ayu_userpic.h"
+#include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "styles/style_info.h"
 
@@ -841,13 +843,102 @@ void SetupAccountsWrap(
 	return (modifiers & Qt::ShiftModifier) && (modifiers & Qt::AltModifier);
 }
 
+[[nodiscard]] object_ptr<Ui::SettingsButton> MakeUnifiedHubButton(
+		QWidget *parent,
+		not_null<Window::SessionController*> window,
+		Fn<void()> onActivate) {
+	const auto active = window->window().unifiedHubMode();
+
+	auto result = object_ptr<Ui::SettingsButton>(
+		parent,
+		rpl::single(u"Unified Hub"_q),
+		st::mainMenuAddAccountButton);
+	const auto raw = result.data();
+
+	Badge::AddUnread(
+		raw,
+		Ayu::UnifiedHub::Manager::Instance().unreadCountValue(
+		) | rpl::map([](int count) {
+			return Badge::UnreadBadge{ .count = count, .muted = false };
+		}));
+
+	struct State {
+		State(QWidget *parent) : icon(parent) {
+			icon.setAttribute(Qt::WA_TransparentForMouseEvents);
+		}
+		Ui::RpWidget icon;
+	};
+	const auto state = raw->lifetime().make_state<State>(raw);
+
+	const auto userpicSkip = 2 * st::mainMenuAccountLine + st::lineWidth;
+	const auto userpicSize = st::mainMenuAccountSize + userpicSkip * 2;
+	raw->heightValue(
+	) | rpl::on_next([=](int height) {
+		const auto left = st::mainMenuAddAccountButton.iconLeft
+			+ (st::settingsIconAdd.width() - userpicSize) / 2;
+		const auto top = (height - userpicSize) / 2;
+		state->icon.setGeometry(left, top, userpicSize, userpicSize);
+	}, state->icon.lifetime());
+
+	state->icon.paintRequest(
+	) | rpl::on_next([=] {
+		auto p = Painter(&state->icon);
+		auto hq = PainterHighQualityEnabler(p);
+		const auto size = st::mainMenuAccountSize;
+		const auto line = st::mainMenuAccountLine;
+		const auto skip = 2 * line + st::lineWidth;
+		const auto full = size + skip * 2;
+
+		p.setPen(Qt::NoPen);
+		p.setBrush(st::windowBgActive);
+		p.drawEllipse(skip, skip, size, size);
+
+		p.setPen(Qt::white);
+		p.setFont(st::semiboldFont);
+		p.drawText(QRect(skip, skip, size, size), Qt::AlignCenter, u"U"_q);
+
+		if (active) {
+			const auto shift = st::lineWidth + (line * 0.5);
+			const auto diameter = full - 2 * shift;
+			const auto rect = QRectF(shift, shift, diameter, diameter);
+			auto pen = st::windowBgActive->p;
+			pen.setWidthF(line);
+			p.setPen(pen);
+			p.setBrush(Qt::NoBrush);
+			AyuUserpic::PaintShape(p, rect);
+		}
+	}, state->icon.lifetime());
+
+	raw->setAcceptBoth(true);
+	raw->clicks(
+	) | rpl::on_next([=](Qt::MouseButton which) {
+		if (which == Qt::LeftButton) {
+			onActivate();
+		}
+	}, raw->lifetime());
+
+	Ui::SetupButtonContextMenu(raw, &st::popupMenuExpandedSeparator, [=](
+			not_null<Ui::PopupMenu*> menu) {
+		const auto addAction = Ui::Menu::CreateAddActionCallback(menu);
+		addAction(u"Open Unified Hub"_q, [=] {
+			onActivate();
+		}, &st::menuIconProfile);
+		addAction(u"Manage Unified Chats..."_q, [=] {
+			Ayu::UnifiedHub::ShowUnifiedHubBox(window);
+		}, &st::menuIconAddToFolder);
+	});
+
+	return result;
+}
+
 [[nodiscard]] object_ptr<Ui::SettingsButton> MakeAccountButton(
 		QWidget *parent,
 		not_null<Window::SessionController*> window,
 		not_null<::Main::Account*> account,
 		Fn<void(Qt::KeyboardModifiers)> callback,
 		bool locked) {
-	const auto active = (account == &window->session().account());
+	const auto active = (account == &window->session().account())
+		&& !window->window().unifiedHubMode();
 	const auto session = &account->session();
 	const auto user = session->user();
 
@@ -995,6 +1086,15 @@ Ui::RpWidget *AccountsList::addAccountButton() const {
 }
 
 void AccountsList::setup() {
+	if (_controller->isPrimary()) {
+		_outer->insert(
+			_outerIndex,
+			MakeUnifiedHubButton(_outer.get(), _controller, [=] {
+				_closeRequests.fire({});
+				_controller->window().openUnifiedHub();
+			}));
+		++_outerIndex;
+	}
 	_addAccount = setupAdd();
 
 	rpl::single(rpl::empty) | rpl::then(
@@ -1156,6 +1256,7 @@ void AccountsList::rebuild() {
 					return;
 				}
 				if (account == &_controller->session().account()) {
+					_controller->window().setUnifiedHubMode(false);
 					_closeRequests.fire({});
 					return;
 				}
@@ -1163,6 +1264,9 @@ void AccountsList::rebuild() {
 				auto activate = [=, guard = _accountSwitchGuard.make_guard()]{
 					if (guard) {
 						_reorder->finishReordering();
+						if (!newWindow) {
+							_controller->window().setUnifiedHubMode(false);
+						}
 						if (newWindow) {
 							_closeRequests.fire({});
 							Core::App().ensureSeparateWindowFor(account);

@@ -7,9 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "data/data_peer_id.h"
 #include "mainwindow.h"
 #include "window/window_adaptive.h"
 #include "window/window_separate_id.h"
+
+#include <optional>
+#include <utility>
 
 namespace Main {
 class Account;
@@ -52,6 +56,16 @@ public:
 	void showAccount(not_null<Main::Account*> account);
 	[[nodiscard]] SeparateId id() const;
 	[[nodiscard]] bool isPrimary() const;
+
+	[[nodiscard]] bool unifiedHubMode() const {
+		return _unifiedHubMode.current();
+	}
+	[[nodiscard]] rpl::producer<bool> unifiedHubModeValue() const {
+		return _unifiedHubMode.value();
+	}
+	void setUnifiedHubMode(bool enabled);
+	void openUnifiedHub();
+	void openUnifiedChat(long long accountUserId, PeerId peerId);
 
 	[[nodiscard]] not_null<::MainWindow*> widget() {
 		return &_widget;
@@ -200,6 +214,9 @@ private:
 	rpl::variable<FloatDelegate*> _floatPlayerDelegate = nullptr;
 
 	QString _highlightControlId;
+
+	rpl::variable<bool> _unifiedHubMode = false;
+	std::optional<std::pair<long long, PeerId>> _pendingUnifiedChat;
 
 	rpl::lifetime _accountLifetime;
 	rpl::lifetime _lifetime;

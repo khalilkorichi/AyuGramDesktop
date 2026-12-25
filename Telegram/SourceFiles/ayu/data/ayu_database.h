@@ -71,4 +71,11 @@ void deleteAllExclusions();
 
 void moveCurrentDatabase();
 
+[[nodiscard]] std::vector<UnifiedChatEntry> getAllUnifiedChats();
+void addUnifiedChat(const UnifiedChatEntry &entry);
+void removeUnifiedChat(ID userId, ID peerId);
+void updateUnifiedChatOrder(ID userId, ID peerId, int pinnedOrder);
+void updateUnifiedChatColor(ID userId, ID peerId, int customColor);
+void clearUnifiedChats();
+
 } // namespace AyuDatabase

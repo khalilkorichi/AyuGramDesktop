@@ -77,7 +77,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "boxes/peers/edit_participants_box.h"
+#include "window/window_controller.h"
 #include "data/data_chat_filters.h"
 #include "history/admin_log/history_admin_log_section.h"
 #include "styles/style_ayu_icons.h"
@@ -198,6 +200,11 @@ TopBarWidget::TopBarWidget(
 	AyuSettings::getInstance().quickAdminShortcutsChanges(
 	) | rpl::on_next([=](bool) {
 		updateControlsVisibility();
+	}, lifetime());
+
+	_controller->window().unifiedHubModeValue(
+	) | rpl::on_next([=](bool) {
+		update();
 	}, lifetime());
 
 	_back->setAcceptBoth();
@@ -853,6 +860,31 @@ void TopBarWidget::paintStatus(
 		int top,
 		int availableWidth,
 		int outerWidth) {
+	if (_controller->window().unifiedHubMode()) {
+		const auto userId = static_cast<ID>(session().userId().bare);
+		auto &manager = Ayu::UnifiedHub::Manager::Instance();
+		const auto accountName = manager.accountDisplayName(userId);
+		const auto accent = manager.accountAccentColor(userId);
+		const auto pillText = st::dialogsDateFont->elided(
+			accountName,
+			std::min(160, std::max(0, availableWidth / 2)));
+		const auto pillW = st::dialogsDateFont->width(pillText) + 12;
+		const auto pillH = st::dialogsTextFont->height;
+		if (pillW > 0 && pillW < availableWidth) {
+			auto hq = PainterHighQualityEnabler(p);
+			const auto pillRect = QRect(left, top, pillW, pillH);
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 42));
+			p.drawRoundedRect(pillRect, 5, 5);
+			p.setFont(st::dialogsDateFont);
+			p.setPen(accent);
+			p.drawText(pillRect, Qt::AlignCenter, pillText);
+			p.setFont(st::dialogsTextFont);
+			const auto shift = pillW + 6;
+			left += shift;
+			availableWidth = std::max(0, availableWidth - shift);
+		}
+	}
 	using Section = Dialogs::EntryState::Section;
 	const auto section = _activeChat.section;
 	if (section == Section::Replies || section == Section::SavedSublist) {

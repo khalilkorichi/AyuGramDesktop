@@ -1,0 +1,273 @@
+// This is the source code of AyuGram for Desktop.
+//
+// We do not and cannot prevent the use of our code,
+// but be respectful and credit the original author.
+//
+// Copyright @Radolyn, 2026
+#include "ayu/features/unified_hub/unified_hub_manager.h"
+
+#include "ayu/data/ayu_database.h"
+#include "base/unixtime.h"
+#include "core/application.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/history.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+
+#include <algorithm>
+#include <array>
+
+namespace Ayu::UnifiedHub {
+namespace {
+
+constexpr auto kUnreadRefreshInterval = crl::time(1500);
+
+const std::array<QColor, 8> kAccentPalette = {
+	QColor(0x3B, 0x82, 0xF6), // Blue
+	QColor(0x10, 0xB9, 0x81), // Emerald
+	QColor(0xF5, 0x9E, 0x0B), // Amber
+	QColor(0xEF, 0x44, 0x44), // Red
+	QColor(0x8B, 0x5C, 0xF6), // Violet
+	QColor(0xEC, 0x48, 0x99), // Pink
+	QColor(0x06, 0xB6, 0xD4), // Cyan
+	QColor(0xF9, 0x73, 0x16), // Orange
+};
+
+} // namespace
+
+Manager &Manager::Instance() {
+	static Manager instance;
+	return instance;
+}
+
+Manager::Manager()
+: _refreshTimer([=] { refreshUnreadCount(); }) {
+}
+
+void Manager::initialize() {
+	if (_initialized) {
+		return;
+	}
+	_initialized = true;
+	_entries = AyuDatabase::getAllUnifiedChats();
+	std::sort(_entries.begin(), _entries.end(), [](
+			const UnifiedChatEntry &a,
+			const UnifiedChatEntry &b) {
+		if (a.pinnedOrder != b.pinnedOrder) {
+			return a.pinnedOrder < b.pinnedOrder;
+		}
+		return a.fakeId < b.fakeId;
+	});
+	refreshUnreadCount();
+	_refreshTimer.callEach(kUnreadRefreshInterval);
+}
+
+bool Manager::contains(ID userId, PeerId peerId) const {
+	const auto rawPeer = RawFromPeerId(peerId);
+	return std::any_of(_entries.begin(), _entries.end(), [&](
+			const UnifiedChatEntry &entry) {
+		return entry.userId == userId && entry.peerId == rawPeer;
+	});
+}
+
+void Manager::addChat(ID userId, PeerId peerId, int customColor) {
+	if (!userId || !peerId) {
+		return;
+	}
+	if (contains(userId, peerId)) {
+		return;
+	}
+	auto nextOrder = 0;
+	for (const auto &existing : _entries) {
+		nextOrder = std::max(nextOrder, existing.pinnedOrder + 1);
+	}
+	UnifiedChatEntry entry;
+	entry.userId = userId;
+	entry.peerId = RawFromPeerId(peerId);
+	entry.pinnedOrder = nextOrder;
+	entry.customColor = customColor;
+	entry.entityCreateDate = base::unixtime::now();
+
+	_entries.push_back(entry);
+	AyuDatabase::addUnifiedChat(entry);
+	refreshUnreadCount();
+	_changes.fire({});
+}
+
+void Manager::removeChat(ID userId, PeerId peerId) {
+	const auto rawPeer = RawFromPeerId(peerId);
+	const auto it = std::remove_if(_entries.begin(), _entries.end(), [&](
+			const UnifiedChatEntry &entry) {
+		return entry.userId == userId && entry.peerId == rawPeer;
+	});
+	if (it == _entries.end()) {
+		return;
+	}
+	_entries.erase(it, _entries.end());
+	AyuDatabase::removeUnifiedChat(userId, rawPeer);
+	persistOrder();
+	refreshUnreadCount();
+	_changes.fire({});
+}
+
+void Manager::toggleChat(ID userId, PeerId peerId) {
+	if (contains(userId, peerId)) {
+		removeChat(userId, peerId);
+	} else {
+		addChat(userId, peerId);
+	}
+}
+
+void Manager::moveChat(ID userId, PeerId peerId, int delta) {
+	if (!delta || _entries.size() < 2) {
+		return;
+	}
+	const auto rawPeer = RawFromPeerId(peerId);
+	auto index = -1;
+	for (auto i = 0; i < int(_entries.size()); ++i) {
+		if (_entries[i].userId == userId && _entries[i].peerId == rawPeer) {
+			index = i;
+			break;
+		}
+	}
+	if (index < 0) {
+		return;
+	}
+	const auto target = std::clamp(
+		index + delta,
+		0,
+		int(_entries.size()) - 1);
+	if (target == index) {
+		return;
+	}
+	std::swap(_entries[index], _entries[target]);
+	persistOrder();
+	_changes.fire({});
+}
+
+void Manager::setChatColor(ID userId, PeerId peerId, int customColor) {
+	const auto rawPeer = RawFromPeerId(peerId);
+	for (auto &entry : _entries) {
+		if (entry.userId == userId && entry.peerId == rawPeer) {
+			entry.customColor = customColor;
+			AyuDatabase::updateUnifiedChatColor(userId, rawPeer, customColor);
+			_changes.fire({});
+			return;
+		}
+	}
+}
+
+void Manager::persistOrder() {
+	for (auto i = 0; i < int(_entries.size()); ++i) {
+		_entries[i].pinnedOrder = i;
+		AyuDatabase::updateUnifiedChatOrder(
+			_entries[i].userId,
+			_entries[i].peerId,
+			i);
+	}
+}
+
+Main::Account *Manager::resolveAccount(ID userId) const {
+	if (!userId || !Core::IsAppLaunched()) {
+		return nullptr;
+	}
+	for (const auto &[index, account] : Core::App().domain().accounts()) {
+		if (const auto session = account->maybeSession()) {
+			if (session->userId().bare == userId) {
+				return account.get();
+			}
+		}
+	}
+	return nullptr;
+}
+
+Main::Session *Manager::resolveSession(ID userId) const {
+	if (const auto account = resolveAccount(userId)) {
+		return account->maybeSession();
+	}
+	return nullptr;
+}
+
+PeerData *Manager::resolvePeer(ID userId, PeerId peerId) const {
+	if (!peerId) {
+		return nullptr;
+	}
+	if (const auto session = resolveSession(userId)) {
+		return session->data().peerLoaded(peerId);
+	}
+	return nullptr;
+}
+
+History *Manager::resolveHistory(ID userId, PeerId peerId) const {
+	if (!peerId) {
+		return nullptr;
+	}
+	if (const auto session = resolveSession(userId)) {
+		return session->data().historyLoaded(peerId);
+	}
+	return nullptr;
+}
+
+QString Manager::accountDisplayName(ID userId) const {
+	if (const auto session = resolveSession(userId)) {
+		const auto name = session->user()->name();
+		if (!name.isEmpty()) {
+			return name;
+		}
+	}
+	return u"Account %1"_q.arg(userId);
+}
+
+QColor Manager::accountAccentColor(ID userId, int customColor) const {
+	if (customColor >= 0) {
+		return QColor::fromRgb(static_cast<QRgb>(customColor));
+	}
+	const auto idx = static_cast<size_t>(std::abs(userId))
+		% kAccentPalette.size();
+	return kAccentPalette[idx];
+}
+
+int Manager::totalUnreadCount() const {
+	auto total = 0;
+	for (const auto &entry : _entries) {
+		if (const auto history = resolveHistory(
+				entry.userId,
+				PeerIdFromRaw(entry.peerId))) {
+			const auto unread = history->unreadCount();
+			if (unread > 0) {
+				total += unread;
+			}
+		}
+	}
+	return total;
+}
+
+int Manager::accountUnreadCount(ID userId) const {
+	auto total = 0;
+	for (const auto &entry : _entries) {
+		if (entry.userId != userId) {
+			continue;
+		}
+		if (const auto history = resolveHistory(
+				entry.userId,
+				PeerIdFromRaw(entry.peerId))) {
+			const auto unread = history->unreadCount();
+			if (unread > 0) {
+				total += unread;
+			}
+		}
+	}
+	return total;
+}
+
+void Manager::refreshUnreadCount() {
+	if (!Core::IsAppLaunched()) {
+		return;
+	}
+	_unreadCount = totalUnreadCount();
+}
+
+} // namespace Ayu::UnifiedHub

@@ -124,3 +124,14 @@ public:
 	int entityCreateDate = 0;
 
 };
+
+class UnifiedChatEntry {
+public:
+	ID fakeId = 0;
+	ID userId = 0;
+	ID peerId = 0;
+	int pinnedOrder = 0;
+	int customColor = -1;
+	int entityCreateDate = 0;
+
+};

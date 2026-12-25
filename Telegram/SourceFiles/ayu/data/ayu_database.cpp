@@ -152,6 +152,19 @@ auto storage = make_storage(
 		make_column("dialogId", &SpyMessageContentsRead::dialogId),
 		make_column("messageId", &SpyMessageContentsRead::messageId),
 		make_column("entityCreateDate", &SpyMessageContentsRead::entityCreateDate)
+	),
+	make_index(
+		"idx_unified_chat_userId_peerId",
+		column<UnifiedChatEntry>(&UnifiedChatEntry::userId),
+		column<UnifiedChatEntry>(&UnifiedChatEntry::peerId)),
+	make_table<UnifiedChatEntry>(
+		"UnifiedChatEntry",
+		make_column("fakeId", &UnifiedChatEntry::fakeId, primary_key().autoincrement()),
+		make_column("userId", &UnifiedChatEntry::userId),
+		make_column("peerId", &UnifiedChatEntry::peerId),
+		make_column("pinnedOrder", &UnifiedChatEntry::pinnedOrder),
+		make_column("customColor", &UnifiedChatEntry::customColor),
+		make_column("entityCreateDate", &UnifiedChatEntry::entityCreateDate)
 	)
 );
 
@@ -687,6 +700,91 @@ bool hasPerDialogFilters() {
 	} catch (const std::exception &ex) {
 		LOG(("Failed to check if there's any filters: %1").arg(ex.what()));
 		return false;
+	}
+}
+
+std::vector<UnifiedChatEntry> getAllUnifiedChats() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.get_all<UnifiedChatEntry>(
+			order_by(&UnifiedChatEntry::pinnedOrder).asc());
+	} catch (const std::exception &ex) {
+		LOG(("Failed to get unified chats: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void addUnifiedChat(const UnifiedChatEntry &entry) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.remove_all<UnifiedChatEntry>(
+			where(
+				c(&UnifiedChatEntry::userId) == entry.userId
+				and c(&UnifiedChatEntry::peerId) == entry.peerId
+			)
+		);
+		storage.insert(entry);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to add unified chat: %1").arg(ex.what()));
+	}
+}
+
+void removeUnifiedChat(ID userId, ID peerId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<UnifiedChatEntry>(
+			where(
+				c(&UnifiedChatEntry::userId) == userId
+				and c(&UnifiedChatEntry::peerId) == peerId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to remove unified chat: %1").arg(ex.what()));
+	}
+}
+
+void updateUnifiedChatOrder(ID userId, ID peerId, int pinnedOrder) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.update_all(
+			set(c(&UnifiedChatEntry::pinnedOrder) = pinnedOrder),
+			where(
+				c(&UnifiedChatEntry::userId) == userId
+				and c(&UnifiedChatEntry::peerId) == peerId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to update unified chat order: %1").arg(ex.what()));
+	}
+}
+
+void updateUnifiedChatColor(ID userId, ID peerId, int customColor) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.update_all(
+			set(c(&UnifiedChatEntry::customColor) = customColor),
+			where(
+				c(&UnifiedChatEntry::userId) == userId
+				and c(&UnifiedChatEntry::peerId) == peerId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to update unified chat color: %1").arg(ex.what()));
+	}
+}
+
+void clearUnifiedChats() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<UnifiedChatEntry>();
+	} catch (const std::exception &ex) {
+		LOG(("Failed to clear unified chats: %1").arg(ex.what()));
 	}
 }
 

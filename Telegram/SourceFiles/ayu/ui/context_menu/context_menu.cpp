@@ -12,6 +12,7 @@
 #include "ayu/features/filters/filters_controller.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/features/forward/ayu_forward_rich.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/context_menu/menu_item_subtext.h"
 #include "ayu/ui/message_history/history_section.h"
 #include "ayu/ui/settings/filters/edit_filter.h"
@@ -277,6 +278,28 @@ void AddAyuGramActions(
 		const Window::PeerMenuCallback &addCallback) {
 	if (!peerData) {
 		return;
+	}
+
+	{
+		const auto userId = static_cast<ID>(
+			sessionController->session().userId().bare);
+		const auto peerId = peerData->id;
+		const auto inHub = Ayu::UnifiedHub::Manager::Instance().contains(
+			userId,
+			peerId);
+		addCallback(
+			inHub
+				? u"Remove from Unified Hub"_q
+				: u"Add to Unified Hub"_q,
+			[=] {
+				auto &manager = Ayu::UnifiedHub::Manager::Instance();
+				manager.toggleChat(userId, peerId);
+				sessionController->showToast(
+					manager.contains(userId, peerId)
+						? u"Added to Unified Hub"_q
+						: u"Removed from Unified Hub"_q);
+			},
+			inHub ? &st::menuIconUnpin : &st::menuIconAddToFolder);
 	}
 
 	const auto &settings = AyuSettings::getInstance();

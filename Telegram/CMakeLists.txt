@@ -282,6 +282,12 @@ set(ayugram_files
         ayu/features/filters/filters_cache_controller.h
         ayu/features/filters/filters_utils.cpp
         ayu/features/filters/filters_utils.h
+        ayu/features/unified_hub/unified_hub_manager.cpp
+        ayu/features/unified_hub/unified_hub_manager.h
+        ayu/ui/unified_hub/unified_dialogs_widget.cpp
+        ayu/ui/unified_hub/unified_dialogs_widget.h
+        ayu/ui/unified_hub/unified_hub_box.cpp
+        ayu/ui/unified_hub/unified_hub_box.h
         ayu/data/messages_storage.cpp
         ayu/data/messages_storage.h
         ayu/data/entities.h
@@ -3312,7 +3318,7 @@ else()
         set(bundle_identifier "one.ayugram.AyuGramDesktop")
     endif()
     set(bundle_entitlements "Telegram.entitlements")
-    set(output_name "AyuGram")
+    set(output_name "AyuGramUnified")
 endif()
 
 if (CMAKE_GENERATOR STREQUAL Xcode)
