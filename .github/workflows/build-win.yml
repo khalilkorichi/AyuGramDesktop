@@ -141,6 +141,15 @@ jobs:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.OS }}-x64-libs-${{ env.CACHE_KEY }}
 
+      - name: Free disk space before app build
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Remove-Item "$env:TBUILD\ThirdParty\rust", "$env:TBUILD\ThirdParty\msys64", "$env:TBUILD\ThirdParty\Strawberry", "$env:USERPROFILE\.nuget\packages" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('Disk C: {0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
       - name: Configure and build AyuGramUnified
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram

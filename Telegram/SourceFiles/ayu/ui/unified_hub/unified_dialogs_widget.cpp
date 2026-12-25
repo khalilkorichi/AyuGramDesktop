@@ -22,6 +22,7 @@
 #include "mainwindow.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/scroll_area.h"
@@ -297,7 +298,7 @@ protected:
 			if (pill.rect.contains(e->pos())) {
 				if (_selectedUserId != pill.userId) {
 					_selectedUserId = pill.userId;
-					_selectionChanged.fire(_selectedUserId);
+					_selectionChanged.fire_copy(_selectedUserId);
 					update();
 				}
 				return;
