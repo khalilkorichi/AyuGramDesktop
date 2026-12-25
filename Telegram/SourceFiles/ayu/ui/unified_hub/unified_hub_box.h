@@ -6,6 +6,9 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
+#include "ayu/data/entities.h"
+#include "data/data_peer_id.h"
+
 namespace Window {
 class SessionController;
 } // namespace Window
@@ -13,5 +16,9 @@ class SessionController;
 namespace Ayu::UnifiedHub {
 
 void ShowUnifiedHubBox(not_null<Window::SessionController*> controller);
+void ShowChatCrmBox(
+	not_null<Window::SessionController*> controller,
+	ID userId,
+	PeerId peerId);
 
 } // namespace Ayu::UnifiedHub

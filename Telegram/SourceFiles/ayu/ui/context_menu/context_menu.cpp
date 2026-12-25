@@ -13,6 +13,7 @@
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/features/forward/ayu_forward_rich.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "ayu/ui/context_menu/menu_item_subtext.h"
 #include "ayu/ui/message_history/history_section.h"
 #include "ayu/ui/settings/filters/edit_filter.h"
@@ -300,6 +301,16 @@ void AddAyuGramActions(
 						: u"Removed from Unified Hub"_q);
 			},
 			inHub ? &st::menuIconUnpin : &st::menuIconAddToFolder);
+
+		addCallback(
+			u"CRM Note & Category..."_q,
+			[=] {
+				Ayu::UnifiedHub::ShowChatCrmBox(
+					sessionController,
+					userId,
+					peerId);
+			},
+			&st::menuIconEdit);
 	}
 
 	const auto &settings = AyuSettings::getInstance();

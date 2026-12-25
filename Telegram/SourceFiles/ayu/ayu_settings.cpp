@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/ayu_settings.h"
 
+#include "api/api_updates.h"
 #include "ayu/features/filters/filters_cache_controller.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
 #include "ayu/features/translator/ayu_translator.h"
@@ -13,6 +14,7 @@
 #include "ayu/ayu_ui_settings.h"
 #include "ayu/ayu_worker.h"
 #include "core/application.h"
+#include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "platform/platform_translate_provider.h"
@@ -23,7 +25,9 @@
 
 #include <QtCore/QFile>
 #include <QtCore/QSaveFile>
+#include <QtCore/QTime>
 #include <QtWidgets/QApplication>
+#include <algorithm>
 
 using json = nlohmann::json;
 
@@ -182,6 +186,7 @@ void GhostModeAccountSettings::setGhostModeEnabled(bool val) {
 	if (val) {
 		if (const auto window = Core::App().activeWindow()) {
 			if (const auto session = window->maybeSession()) {
+				AyuSettings::disableStayOnlineIfActive(session->userId().bare);
 				AyuWorker::markAsOnline(session);
 			}
 		}
@@ -259,6 +264,67 @@ void from_json(const nlohmann::json &j, GhostModeAccountSettings &s) {
 	s._sendOnlinePacketsLocked = ValueOr(j, "sendOnlinePacketsLocked", false);
 	s._sendUploadProgressLocked = ValueOr(j, "sendUploadProgressLocked", false);
 	s._sendOfflinePacketAfterOnlineLocked = ValueOr(j, "sendOfflinePacketAfterOnlineLocked", false);
+}
+
+bool StayOnlineAccountSettings::isEffectiveActive() const {
+	if (!_enabled.current()) {
+		return false;
+	}
+	if (!_scheduleEnabled.current()) {
+		return true;
+	}
+	const auto hour = QTime::currentTime().hour();
+	const auto start = _startHour.current();
+	const auto end = _endHour.current();
+	if (start == end) {
+		return true;
+	}
+	if (start < end) {
+		return (hour >= start) && (hour < end);
+	}
+	return (hour >= start) || (hour < end);
+}
+
+void StayOnlineAccountSettings::setEnabled(bool val) {
+	if (_enabled.current() == val) return;
+	_enabled = val;
+	AyuSettings::save();
+}
+
+void StayOnlineAccountSettings::setScheduleEnabled(bool val) {
+	if (_scheduleEnabled.current() == val) return;
+	_scheduleEnabled = val;
+	AyuSettings::save();
+}
+
+void StayOnlineAccountSettings::setStartHour(int val) {
+	val = std::clamp(val, 0, 23);
+	if (_startHour.current() == val) return;
+	_startHour = val;
+	AyuSettings::save();
+}
+
+void StayOnlineAccountSettings::setEndHour(int val) {
+	val = std::clamp(val, 0, 23);
+	if (_endHour.current() == val) return;
+	_endHour = val;
+	AyuSettings::save();
+}
+
+void to_json(nlohmann::json &j, const StayOnlineAccountSettings &s) {
+	j = nlohmann::json{
+		{"enabled", s._enabled.current()},
+		{"scheduleEnabled", s._scheduleEnabled.current()},
+		{"startHour", s._startHour.current()},
+		{"endHour", s._endHour.current()}
+	};
+}
+
+void from_json(const nlohmann::json &j, StayOnlineAccountSettings &s) {
+	s._enabled = ValueOr(j, "enabled", false);
+	s._scheduleEnabled = ValueOr(j, "scheduleEnabled", false);
+	s._startHour = std::clamp(ValueOr(j, "startHour", 9), 0, 23);
+	s._endHour = std::clamp(ValueOr(j, "endHour", 23), 0, 23);
 }
 
 void MessageShotSettings::setShowBackground(bool val) {
@@ -502,6 +568,70 @@ GhostModeAccountSettings &AyuSettings::ghost() {
 		}
 	}
 	return ghost(0);
+}
+
+StayOnlineAccountSettings &AyuSettings::stayOnline(
+		not_null<Main::Session*> session) {
+	return stayOnline(session->userId().bare);
+}
+
+StayOnlineAccountSettings &AyuSettings::stayOnline(uint64 userId) {
+	auto &settings = getInstance();
+	auto it = settings._stayOnlineAccounts.find(userId);
+	if (it == settings._stayOnlineAccounts.end()) {
+		auto account = std::make_unique<StayOnlineAccountSettings>();
+		it = settings._stayOnlineAccounts.emplace(
+			userId,
+			std::move(account)).first;
+	}
+	return *it->second;
+}
+
+StayOnlineAccountSettings &AyuSettings::stayOnline() {
+	if (const auto window = Core::App().activeWindow()) {
+		if (const auto session = window->maybeSession()) {
+			return stayOnline(session);
+		}
+	}
+	return stayOnline(0);
+}
+
+void AyuSettings::setStayOnlineEnabled(uint64 userId, bool enabled) {
+	stayOnline(userId).setEnabled(enabled);
+	if (enabled) {
+		auto &g = ghost(userId);
+		if (!g.sendOnlinePackets()) {
+			g.setSendOnlinePackets(true);
+		}
+		if (g.sendOfflinePacketAfterOnline()) {
+			g.setSendOfflinePacketAfterOnline(false);
+		}
+	}
+	if (Core::IsAppLaunched() && Core::App().domain().started()) {
+		for (const auto &[index, account] : Core::App().domain().accounts()) {
+			if (const auto session = account->maybeSession()) {
+				if (session->userId().bare == userId) {
+					session->updates().updateOnline(crl::now());
+					break;
+				}
+			}
+		}
+	}
+}
+
+void AyuSettings::disableStayOnlineIfActive(uint64 userId) {
+	auto &s = stayOnline(userId);
+	if (s.enabled()) {
+		s.setEnabled(false);
+	}
+}
+
+bool AyuSettings::isNotificationBlurEffective() const {
+	const auto active = _notificationBlurEnabled.current()
+		|| (_notificationBlurInStreamerMode.current() && _streamerMode.current());
+	return active && (_notificationBlurName.current()
+		|| _notificationBlurAvatar.current()
+		|| _notificationBlurMessage.current());
 }
 
 void AyuSettings::setUseGlobalGhostMode(bool val) {
@@ -1146,14 +1276,62 @@ void AyuSettings::setStreamerMode(bool val) {
 	save();
 }
 
+void AyuSettings::setNotificationBlurEnabled(bool val) {
+	if (_notificationBlurEnabled.current() == val) return;
+	_notificationBlurEnabled = val;
+	save();
+}
+
+void AyuSettings::setNotificationBlurName(bool val) {
+	if (_notificationBlurName.current() == val) return;
+	_notificationBlurName = val;
+	save();
+}
+
+void AyuSettings::setNotificationBlurAvatar(bool val) {
+	if (_notificationBlurAvatar.current() == val) return;
+	_notificationBlurAvatar = val;
+	save();
+}
+
+void AyuSettings::setNotificationBlurMessage(bool val) {
+	if (_notificationBlurMessage.current() == val) return;
+	_notificationBlurMessage = val;
+	save();
+}
+
+void AyuSettings::setNotificationBlurRadius(int val) {
+	val = std::clamp(val, 2, 24);
+	if (_notificationBlurRadius.current() == val) return;
+	_notificationBlurRadius = val;
+	save();
+}
+
+void AyuSettings::setNotificationBlurInStreamerMode(bool val) {
+	if (_notificationBlurInStreamerMode.current() == val) return;
+	_notificationBlurInStreamerMode = val;
+	save();
+}
+
+void AyuSettings::setUnifiedAutoSortByActivity(bool val) {
+	if (_unifiedAutoSortByActivity.current() == val) return;
+	_unifiedAutoSortByActivity = val;
+	save();
+}
+
 void to_json(nlohmann::json &j, const AyuSettings &s) {
 	auto ghostAccounts = nlohmann::json::object();
 	for (const auto &[key, value] : s._ghostAccounts) {
 		ghostAccounts[std::to_string(key)] = *value;
 	}
+	auto stayOnlineAccounts = nlohmann::json::object();
+	for (const auto &[key, value] : s._stayOnlineAccounts) {
+		stayOnlineAccounts[std::to_string(key)] = *value;
+	}
 
 	j = nlohmann::json{
 		{"ghostModeSettings", ghostAccounts},
+		{"stayOnlineSettings", stayOnlineAccounts},
 		{"useGlobalGhostMode", s._useGlobalGhostMode.current()},
 		{"saveDeletedMessages", s._saveDeletedMessages.current()},
 		{"saveMessagesHistory", s._saveMessagesHistory.current()},
@@ -1247,6 +1425,13 @@ void to_json(nlohmann::json &j, const AyuSettings &s) {
 		{"avatarCorners", s._avatarCorners.current()},
 		{"singleCornerRadius", s._singleCornerRadius.current()},
 		{"streamerMode", s._streamerMode.current()},
+		{"notificationBlurEnabled", s._notificationBlurEnabled.current()},
+		{"notificationBlurName", s._notificationBlurName.current()},
+		{"notificationBlurAvatar", s._notificationBlurAvatar.current()},
+		{"notificationBlurMessage", s._notificationBlurMessage.current()},
+		{"notificationBlurRadius", s._notificationBlurRadius.current()},
+		{"notificationBlurInStreamerMode", s._notificationBlurInStreamerMode.current()},
+		{"unifiedAutoSortByActivity", s._unifiedAutoSortByActivity.current()},
 		{"messageShotSettings", s._messageShotSettings}
 	};
 }
@@ -1265,6 +1450,22 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 			auto &account = s._ghostAccounts[userId];
 			if (!account) {
 				account = std::make_unique<GhostModeAccountSettings>();
+			}
+			from_json(value, *account);
+		}
+	}
+
+	const auto stayOnlineSettings = j.find("stayOnlineSettings");
+	if (stayOnlineSettings != j.end() && stayOnlineSettings->is_object()) {
+		for (const auto &[key, value] : stayOnlineSettings->items()) {
+			auto ok = false;
+			const auto userId = QString::fromStdString(key).toULongLong(&ok);
+			if (!ok) {
+				continue;
+			}
+			auto &account = s._stayOnlineAccounts[userId];
+			if (!account) {
+				account = std::make_unique<StayOnlineAccountSettings>();
 			}
 			from_json(value, *account);
 		}
@@ -1363,6 +1564,13 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._avatarCorners = ValueOr(j, "avatarCorners", defaults._avatarCorners.current());
 	s._singleCornerRadius = ValueOr(j, "singleCornerRadius", defaults._singleCornerRadius.current());
 	s._streamerMode = ValueOr(j, "streamerMode", defaults._streamerMode.current());
+	s._notificationBlurEnabled = ValueOr(j, "notificationBlurEnabled", defaults._notificationBlurEnabled.current());
+	s._notificationBlurName = ValueOr(j, "notificationBlurName", defaults._notificationBlurName.current());
+	s._notificationBlurAvatar = ValueOr(j, "notificationBlurAvatar", defaults._notificationBlurAvatar.current());
+	s._notificationBlurMessage = ValueOr(j, "notificationBlurMessage", defaults._notificationBlurMessage.current());
+	s._notificationBlurRadius = std::clamp(ValueOr(j, "notificationBlurRadius", defaults._notificationBlurRadius.current()), 2, 24);
+	s._notificationBlurInStreamerMode = ValueOr(j, "notificationBlurInStreamerMode", defaults._notificationBlurInStreamerMode.current());
+	s._unifiedAutoSortByActivity = ValueOr(j, "unifiedAutoSortByActivity", defaults._unifiedAutoSortByActivity.current());
 
 	const auto messageShotSettings = j.find("messageShotSettings");
 	if (messageShotSettings != j.end() && messageShotSettings->is_object()) {

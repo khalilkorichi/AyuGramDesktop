@@ -284,10 +284,16 @@ set(ayugram_files
         ayu/features/filters/filters_utils.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
+        ayu/features/bulk_send/bulk_send_manager.cpp
+        ayu/features/bulk_send/bulk_send_manager.h
         ayu/ui/unified_hub/unified_dialogs_widget.cpp
         ayu/ui/unified_hub/unified_dialogs_widget.h
         ayu/ui/unified_hub/unified_hub_box.cpp
         ayu/ui/unified_hub/unified_hub_box.h
+        ayu/ui/bulk_send/bulk_send_box.cpp
+        ayu/ui/bulk_send/bulk_send_box.h
+        ayu/ui/power_tools/power_tools_boxes.cpp
+        ayu/ui/power_tools/power_tools_boxes.h
         ayu/data/messages_storage.cpp
         ayu/data/messages_storage.h
         ayu/data/entities.h

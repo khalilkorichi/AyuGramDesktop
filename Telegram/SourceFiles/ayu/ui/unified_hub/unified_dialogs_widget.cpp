@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/ui/unified_hub/unified_dialogs_widget.h"
 
+#include "ayu/ayu_settings.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "base/unique_qptr.h"
@@ -204,10 +205,27 @@ public:
 			}
 		}
 
+		for (const auto &cat : manager.allCategories()) {
+			_pills.push_back(Pill{
+				.userId = 0,
+				.category = cat,
+				.label = u"#%1"_q.arg(cat),
+				.accent = QColor(0x8B, 0x5C, 0xF6),
+				.unread = 0,
+			});
+		}
+
 		if (_selectedUserId != 0
 			&& std::find(seen.begin(), seen.end(), _selectedUserId) == seen.end()) {
 			_selectedUserId = 0;
-			_selectionChanged.fire(0);
+			_selectionChanged.fire({});
+		}
+		if (!_selectedCategory.isEmpty()) {
+			const auto cats = manager.allCategories();
+			if (std::find(cats.begin(), cats.end(), _selectedCategory) == cats.end()) {
+				_selectedCategory.clear();
+				_selectionChanged.fire({});
+			}
 		}
 
 		layoutPills();
@@ -217,8 +235,11 @@ public:
 	[[nodiscard]] ID selectedUserId() const {
 		return _selectedUserId;
 	}
+	[[nodiscard]] QString selectedCategory() const {
+		return _selectedCategory;
+	}
 
-	[[nodiscard]] rpl::producer<ID> selectionChanged() const {
+	[[nodiscard]] rpl::producer<> selectionChanged() const {
 		return _selectionChanged.events();
 	}
 
@@ -235,7 +256,8 @@ protected:
 		p.setFont(st::dialogsDateFont);
 		for (auto i = 0; i < int(_pills.size()); ++i) {
 			const auto &pill = _pills[i];
-			const auto active = (pill.userId == _selectedUserId);
+			const auto active = (pill.userId == _selectedUserId)
+				&& (pill.category == _selectedCategory);
 			const auto hovered = (i == _hovered);
 
 			QColor bg = active
@@ -296,9 +318,11 @@ protected:
 		}
 		for (const auto &pill : _pills) {
 			if (pill.rect.contains(e->pos())) {
-				if (_selectedUserId != pill.userId) {
+				if (_selectedUserId != pill.userId
+					|| _selectedCategory != pill.category) {
 					_selectedUserId = pill.userId;
-					_selectionChanged.fire_copy(_selectedUserId);
+					_selectedCategory = pill.category;
+					_selectionChanged.fire({});
 					update();
 				}
 				return;
@@ -309,6 +333,7 @@ protected:
 private:
 	struct Pill {
 		ID userId = 0;
+		QString category;
 		QString label;
 		QColor accent;
 		int unread = 0;
@@ -345,8 +370,9 @@ private:
 
 	std::vector<Pill> _pills;
 	ID _selectedUserId = 0;
+	QString _selectedCategory;
 	int _hovered = -1;
-	rpl::event_stream<ID> _selectionChanged;
+	rpl::event_stream<> _selectionChanged;
 
 };
 
@@ -368,8 +394,9 @@ public:
 		_emptyAddButton->hide();
 	}
 
-	void setFilter(ID userId, const QString &query) {
+	void setFilter(ID userId, const QString &category, const QString &query) {
 		_filterUserId = userId;
+		_filterCategory = category;
 		_query = query.trimmed().toLower();
 		rebuild();
 	}
@@ -391,6 +418,10 @@ public:
 				continue;
 			}
 			const auto peerId = PeerIdFromRaw(entry.peerId);
+			const auto meta = manager.chatMeta(entry.userId, peerId);
+			if (!_filterCategory.isEmpty() && meta.category != _filterCategory) {
+				continue;
+			}
 			const auto peer = manager.resolvePeer(entry.userId, peerId);
 			const auto history = manager.resolveHistory(entry.userId, peerId);
 			const auto accountName = manager.accountDisplayName(entry.userId);
@@ -400,7 +431,10 @@ public:
 
 			if (!_query.isEmpty()
 				&& !title.toLower().contains(_query)
-				&& !accountName.toLower().contains(_query)) {
+				&& !accountName.toLower().contains(_query)
+				&& !meta.crmTag.toLower().contains(_query)
+				&& !meta.category.toLower().contains(_query)
+				&& !meta.crmNote.toLower().contains(_query)) {
 				continue;
 			}
 
@@ -425,6 +459,11 @@ public:
 			row.accountColor = manager.accountAccentColor(
 				entry.userId,
 				entry.customColor);
+			row.crmTag = meta.crmTag;
+			row.category = meta.category;
+			row.pinned = meta.pinned;
+			row.pinnedOrder = entry.pinnedOrder;
+			row.lastDate = lastDate;
 			row.preview = preview;
 			row.timeText = FormatShortTime(lastDate);
 			row.unreadCount = unread;
@@ -434,6 +473,20 @@ public:
 				row.userpic = std::move(it->second);
 			}
 			_rows.push_back(std::move(row));
+		}
+
+		if (AyuSettings::getInstance().unifiedAutoSortByActivity()) {
+			std::stable_sort(_rows.begin(), _rows.end(), [](
+					const Row &a,
+					const Row &b) {
+				if (a.pinned != b.pinned) {
+					return a.pinned > b.pinned;
+				}
+				if (a.lastDate != b.lastDate) {
+					return a.lastDate > b.lastDate;
+				}
+				return a.pinnedOrder < b.pinnedOrder;
+			});
 		}
 
 		if (_hovered >= int(_rows.size())) {
@@ -572,7 +625,7 @@ protected:
 			p.setFont(st::dialogsDateFont);
 			const auto pillText = st::dialogsDateFont->elided(
 				row.accountName,
-				std::max(0, pillAvail - 14));
+				std::max(0, std::min(120, pillAvail - 14)));
 			const auto pillW = std::min(
 				st::dialogsDateFont->width(pillText) + 12,
 				pillAvail);
@@ -586,6 +639,32 @@ protected:
 			p.drawRoundedRect(pillRect, 6, 6);
 			p.setPen(row.accountColor);
 			p.drawText(pillRect, Qt::AlignCenter, pillText);
+
+			auto nextX = pillRect.right() + 5;
+			if (!row.crmTag.isEmpty() && nextX + 24 < contentLeft + pillAvail) {
+				const auto remW = contentLeft + pillAvail - nextX;
+				const auto tagText = st::dialogsDateFont->elided(
+					row.crmTag,
+					std::max(0, remW - 12));
+				const auto tagW = std::min(
+					st::dialogsDateFont->width(tagText) + 12,
+					remW);
+				const auto tagRect = QRect(nextX, y + 31, tagW, 18);
+				const auto tagColor = QColor(0xF5, 0x9E, 0x0B);
+				p.setPen(Qt::NoPen);
+				p.setBrush(QColor(tagColor.red(), tagColor.green(), tagColor.blue(), 42));
+				p.drawRoundedRect(tagRect, 6, 6);
+				p.setPen(tagColor);
+				p.drawText(tagRect, Qt::AlignCenter, tagText);
+				nextX = tagRect.right() + 5;
+			}
+			if (row.pinned && nextX + 18 < contentLeft + pillAvail) {
+				p.setPen(st::windowSubTextFg);
+				p.drawText(
+					QRect(nextX, y + 31, 20, 18),
+					Qt::AlignVCenter | Qt::AlignLeft,
+					QString::fromUtf8("📌"));
+			}
 
 			// Line 3: Last message preview
 			p.setFont(st::dialogsTextFont);
@@ -637,6 +716,8 @@ protected:
 		const auto userId = _rows[idx].userId;
 		const auto peerId = _rows[idx].peerId;
 		const auto accountName = _rows[idx].accountName;
+		const auto isPinned = _rows[idx].pinned;
+		const auto autoSort = AyuSettings::getInstance().unifiedAutoSortByActivity();
 
 		_menu = base::make_unique_q<Ui::PopupMenu>(
 			this,
@@ -646,12 +727,33 @@ protected:
 			_controller->window().openUnifiedChat(userId, peerId);
 		}, &st::menuIconProfile);
 
-		if (idx > 0) {
+		addAction(u"CRM Note & Category..."_q, [=] {
+			ShowChatCrmBox(_controller, userId, peerId);
+		}, &st::menuIconAddToFolder);
+
+		addAction(
+			isPinned ? u"Unpin from Top"_q : u"Pin to Top"_q,
+			[=] {
+				Manager::Instance().toggleChatPinned(userId, peerId);
+			},
+			isPinned ? &st::menuIconUnpin : &st::menuIconPin);
+
+		addAction(
+			autoSort
+				? u"Sort: By Activity (Switch to Manual)"_q
+				: u"Sort: Manual (Switch to Activity)"_q,
+			[=] {
+				AyuSettings::getInstance().setUnifiedAutoSortByActivity(!autoSort);
+				rebuild();
+			},
+			&st::menuIconSettings);
+
+		if (!autoSort && idx > 0) {
 			addAction(u"Move Up"_q, [=] {
 				Manager::Instance().moveChat(userId, peerId, -1);
 			}, &st::menuIconPin);
 		}
-		if (idx + 1 < int(_rows.size())) {
+		if (!autoSort && idx + 1 < int(_rows.size())) {
 			addAction(u"Move Down"_q, [=] {
 				Manager::Instance().moveChat(userId, peerId, 1);
 			}, &st::menuIconUnpin);
@@ -681,6 +783,11 @@ private:
 		QString title;
 		QString accountName;
 		QColor accountColor;
+		QString crmTag;
+		QString category;
+		bool pinned = false;
+		int pinnedOrder = 0;
+		TimeId lastDate = 0;
 		QString preview;
 		QString timeText;
 		int unreadCount = 0;
@@ -718,6 +825,7 @@ private:
 	base::unique_qptr<Ui::PopupMenu> _menu;
 	std::vector<Row> _rows;
 	ID _filterUserId = 0;
+	QString _filterCategory;
 	QString _query;
 	int _hovered = -1;
 
@@ -751,12 +859,16 @@ SectionWidget::SectionWidget(
 	) | rpl::on_next([=] {
 		_list->setFilter(
 			_accountFilter->selectedUserId(),
+			_accountFilter->selectedCategory(),
 			_search->getLastText());
 	}, lifetime());
 
 	_accountFilter->selectionChanged(
-	) | rpl::on_next([=](ID userId) {
-		_list->setFilter(userId, _search->getLastText());
+	) | rpl::on_next([=] {
+		_list->setFilter(
+			_accountFilter->selectedUserId(),
+			_accountFilter->selectedCategory(),
+			_search->getLastText());
 		updateControlsGeometry();
 	}, lifetime());
 
@@ -850,6 +962,7 @@ void SectionWidget::refreshAll() {
 	_accountFilter->rebuild();
 	_list->setFilter(
 		_accountFilter->selectedUserId(),
+		_accountFilter->selectedCategory(),
 		_search->getLastText());
 }
 

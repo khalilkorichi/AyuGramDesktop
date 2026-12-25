@@ -1087,15 +1087,16 @@ void Updates::updateOnline(crl::time lastNonIdleTime, bool gotOtherOffline) {
 		Core::App().checkAutoLock(lastNonIdleTime);
 	});
 
-	// AyuGram sendOnlinePackets
+	// AyuGram sendOnlinePackets & Stay Online
 	const auto &ghost = AyuSettings::ghost(_session);
+	const auto stayOnlineActive = AyuSettings::stayOnline(_session).isEffectiveActive();
 	const auto &config = _session->serverConfig();
 	const auto isOnlineOrig = Core::App().hasActiveWindow(&session());
-	auto isOnline = ghost.sendOnlinePackets() && isOnlineOrig;
+	auto isOnline = stayOnlineActive || (ghost.sendOnlinePackets() && isOnlineOrig);
 
 	int updateIn = config.onlineUpdatePeriod;
 	Assert(updateIn >= 0);
-	if (isOnline) {
+	if (isOnline && !stayOnlineActive) {
 		const auto idle = crl::now() - lastNonIdleTime;
 		if (idle >= config.offlineIdleTimeout) {
 			isOnline = false;

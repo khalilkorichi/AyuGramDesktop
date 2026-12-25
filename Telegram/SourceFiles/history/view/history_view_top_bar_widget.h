@@ -116,6 +116,9 @@ public:
 	[[nodiscard]] rpl::producer<> messageShotSelectionRequest() const {
 		return _messageShotSelection.events();
 	}
+	[[nodiscard]] rpl::producer<> bulkSendSelectionRequest() const {
+		return _bulkSendSelection.events();
+	}
 	[[nodiscard]] rpl::producer<> clearSelectionRequest() const {
 		return _clearSelection.events();
 	}
@@ -214,6 +217,7 @@ private:
 	void setChooseForReportReason(std::optional<Data::ReportInput>);
 	void toggleSelectedControls(bool shown);
 	[[nodiscard]] bool showSelectedActions() const;
+	[[nodiscard]] bool canBulkSend() const;
 
 	const not_null<Window::SessionController*> _controller;
 	const bool _primaryWindow = false;
@@ -236,7 +240,7 @@ private:
 	Ui::Animations::Simple _searchShown;
 
 	object_ptr<Ui::RoundButton> _clear;
-	object_ptr<Ui::RoundButton> _forward, _sendNow, _delete, _messageShot;
+	object_ptr<Ui::RoundButton> _forward, _sendNow, _delete, _messageShot, _bulkSend;
 	object_ptr<Ui::InputField> _searchField = { nullptr };
 	object_ptr<Ui::FadeWrapScaled<Ui::IconButton>> _chooseFromUser
 		= { nullptr };
@@ -288,6 +292,7 @@ private:
 	rpl::event_stream<> _sendNowSelection;
 	rpl::event_stream<> _deleteSelection;
 	rpl::event_stream<> _messageShotSelection;
+	rpl::event_stream<> _bulkSendSelection;
 	rpl::event_stream<> _clearSelection;
 	rpl::event_stream<> _cancelChooseForReport;
 

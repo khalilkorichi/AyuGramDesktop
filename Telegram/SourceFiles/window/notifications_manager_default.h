@@ -269,12 +269,16 @@ private:
 	void paintTitle(Painter &p);
 	void paintText(Painter &p);
 	void customEmojiCallback();
+	void rebuildBlurredCache();
 
 	[[nodiscard]] Notifications::Manager::NotificationId myId() const;
 
 	const not_null<PeerData*> _peer;
 
 	QImage _cache;
+	QImage _blurredCache;
+	bool _blurHovered = false;
+	Ui::Animations::Simple _a_blurOpacity;
 	Ui::Text::String _titleCache;
 	Ui::Text::String _textCache;
 	QRect _titleRect;

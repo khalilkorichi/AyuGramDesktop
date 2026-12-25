@@ -135,3 +135,34 @@ public:
 	int entityCreateDate = 0;
 
 };
+
+class UnifiedChatMeta {
+public:
+	ID fakeId = 0;
+	ID userId = 0;
+	ID peerId = 0;
+	std::string category;
+	std::string crmTag;
+	std::string crmNote;
+	int crmColor = -1;
+	bool pinned = false;
+
+};
+
+class BulkSendLog {
+public:
+	ID fakeId = 0;
+	ID accountUserId = 0;
+	ID targetUserId = 0;
+	int sentDate = 0;
+
+};
+
+class QuickReplySnippet {
+public:
+	ID fakeId = 0;
+	std::string shortcut;
+	std::string title;
+	std::string text;
+
+};

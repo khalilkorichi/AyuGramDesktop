@@ -47,6 +47,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtGui/QGuiApplication>
 #include <QtGui/QScreen>
+#include <algorithm>
+#include <cmath>
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
@@ -58,6 +60,117 @@ namespace Window {
 namespace Notifications {
 namespace Default {
 namespace {
+
+constexpr auto kBlurRevealDuration = crl::time(160);
+
+void BoxBlurHorizontal(
+		QImage &src,
+		QImage &dst,
+		const QRect &rect,
+		int radius) {
+	const auto x0 = rect.left();
+	const auto x1 = rect.right();
+	const auto y0 = rect.top();
+	const auto y1 = rect.bottom();
+	const auto span = 2 * radius + 1;
+
+	for (auto y = y0; y <= y1; ++y) {
+		const auto *sline = reinterpret_cast<const QRgb*>(src.constScanLine(y));
+		auto *dline = reinterpret_cast<QRgb*>(dst.scanLine(y));
+		int sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+		for (auto k = -radius; k <= radius; ++k) {
+			const auto sx = std::clamp(x0 + k, x0, x1);
+			const auto px = sline[sx];
+			sumA += qAlpha(px);
+			sumR += qRed(px);
+			sumG += qGreen(px);
+			sumB += qBlue(px);
+		}
+		for (auto x = x0; x <= x1; ++x) {
+			dline[x] = qRgba(
+				sumR / span,
+				sumG / span,
+				sumB / span,
+				sumA / span);
+			const auto outX = std::clamp(x - radius, x0, x1);
+			const auto inX = std::clamp(x + radius + 1, x0, x1);
+			const auto outPx = sline[outX];
+			const auto inPx = sline[inX];
+			sumA += qAlpha(inPx) - qAlpha(outPx);
+			sumR += qRed(inPx) - qRed(outPx);
+			sumG += qGreen(inPx) - qGreen(outPx);
+			sumB += qBlue(inPx) - qBlue(outPx);
+		}
+	}
+}
+
+void BoxBlurVertical(
+		QImage &src,
+		QImage &dst,
+		const QRect &rect,
+		int radius) {
+	const auto x0 = rect.left();
+	const auto x1 = rect.right();
+	const auto y0 = rect.top();
+	const auto y1 = rect.bottom();
+	const auto span = 2 * radius + 1;
+
+	for (auto x = x0; x <= x1; ++x) {
+		int sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+		for (auto k = -radius; k <= radius; ++k) {
+			const auto sy = std::clamp(y0 + k, y0, y1);
+			const auto px = reinterpret_cast<const QRgb*>(
+				src.constScanLine(sy))[x];
+			sumA += qAlpha(px);
+			sumR += qRed(px);
+			sumG += qGreen(px);
+			sumB += qBlue(px);
+		}
+		for (auto y = y0; y <= y1; ++y) {
+			reinterpret_cast<QRgb*>(dst.scanLine(y))[x] = qRgba(
+				sumR / span,
+				sumG / span,
+				sumB / span,
+				sumA / span);
+			const auto outY = std::clamp(y - radius, y0, y1);
+			const auto inY = std::clamp(y + radius + 1, y0, y1);
+			const auto outPx = reinterpret_cast<const QRgb*>(
+				src.constScanLine(outY))[x];
+			const auto inPx = reinterpret_cast<const QRgb*>(
+				src.constScanLine(inY))[x];
+			sumA += qAlpha(inPx) - qAlpha(outPx);
+			sumR += qRed(inPx) - qRed(outPx);
+			sumG += qGreen(inPx) - qGreen(outPx);
+			sumB += qBlue(inPx) - qBlue(outPx);
+		}
+	}
+}
+
+void BlurImageRegion(QImage &img, const QRect &logicalRect, int radius) {
+	if (img.isNull() || radius < 1 || logicalRect.isEmpty()) {
+		return;
+	}
+	const auto dpr = img.devicePixelRatio();
+	const auto scaled = QRect(
+		int(std::floor(logicalRect.x() * dpr)),
+		int(std::floor(logicalRect.y() * dpr)),
+		int(std::ceil(logicalRect.width() * dpr)),
+		int(std::ceil(logicalRect.height() * dpr)));
+	const auto bounds = QRect(0, 0, img.width(), img.height());
+	const auto clipped = scaled.intersected(bounds);
+	if (clipped.width() < 2 || clipped.height() < 2) {
+		return;
+	}
+	const auto pxRadius = std::clamp(
+		int(std::round(radius * dpr)),
+		1,
+		std::min(48, std::max(clipped.width(), clipped.height())));
+	auto tmp = img.copy();
+	for (auto pass = 0; pass < 3; ++pass) {
+		BoxBlurHorizontal(img, tmp, clipped, pxRadius);
+		BoxBlurVertical(tmp, img, clipped, pxRadius);
+	}
+}
 
 [[nodiscard]] int NotifyWidth() {
 	const auto corner = Core::App().settings().notificationsCorner();
@@ -847,6 +960,18 @@ void Notification::paintEvent(QPaintEvent *e) {
 	p.setClipRect(e->rect());
 	p.drawImage(0, 0, _cache);
 
+	if (AyuSettings::getInstance().isNotificationBlurEffective()
+		&& !_blurredCache.isNull()
+		&& !_replyArea) {
+		const auto blurOpacity = _a_blurOpacity.value(
+			_blurHovered ? 0. : 1.);
+		if (blurOpacity > 0.001) {
+			p.setOpacity(blurOpacity);
+			p.drawImage(0, 0, _blurredCache);
+			p.setOpacity(1.);
+		}
+	}
+
 	auto buttonsTop = st::notifyTextTop + st::semiboldFont->height;
 	if (a_actionsOpacity.animating()) {
 		p.setOpacity(a_actionsOpacity.value(1.));
@@ -887,7 +1012,35 @@ void Notification::repaintText() {
 	p.fillRect(_textRect.marginsAdded(margin), st::notificationBg);
 	paintTitle(p);
 	paintText(p);
+	rebuildBlurredCache();
 	update();
+}
+
+void Notification::rebuildBlurredCache() {
+	const auto &settings = AyuSettings::getInstance();
+	if (!settings.isNotificationBlurEffective() || _cache.isNull()) {
+		_blurredCache = QImage();
+		return;
+	}
+	auto blurred = _cache.copy();
+	const auto radius = settings.notificationBlurRadius();
+	if (settings.notificationBlurAvatar()) {
+		const auto photoRect = style::rtlrect(
+			QRect(
+				st::notifyPhotoPos,
+				QSize(st::notifyPhotoSize, st::notifyPhotoSize)),
+			width());
+		BlurImageRegion(blurred, photoRect.adjusted(-2, -2, 2, 2), radius);
+	}
+	if (settings.notificationBlurName() && !_titleRect.isEmpty()) {
+		const auto titleRect = style::rtlrect(_titleRect, width());
+		BlurImageRegion(blurred, titleRect.adjusted(-3, -3, 3, 3), radius);
+	}
+	if (settings.notificationBlurMessage() && !_textRect.isEmpty()) {
+		const auto textRect = style::rtlrect(_textRect, width());
+		BlurImageRegion(blurred, textRect.adjusted(-3, -3, 3, 3), radius);
+	}
+	_blurredCache = std::move(blurred);
 }
 
 void Notification::paintTitle(Painter &p) {
@@ -1079,6 +1232,7 @@ void Notification::updateNotifyDisplay() {
 	}
 
 	_cache = std::move(img);
+	rebuildBlurredCache();
 	if (!canReply()) {
 		toggleActionButtons(false);
 	}
@@ -1111,6 +1265,7 @@ void Notification::updatePeerPhoto() {
 		width(),
 		st::notifyPhotoSize);
 	_userpicView = {};
+	rebuildBlurredCache();
 	update();
 }
 
@@ -1280,6 +1435,14 @@ void Notification::enterEventHook(QEnterEvent *e) {
 	if (!_history) {
 		return;
 	}
+	if (!_blurHovered) {
+		_blurHovered = true;
+		_a_blurOpacity.start(
+			[=] { update(); },
+			_a_blurOpacity.value(1.),
+			0.,
+			kBlurRevealDuration);
+	}
 	manager()->stopAllHiding();
 	if (!_replyArea && canReply()) {
 		toggleActionButtons(true);
@@ -1289,6 +1452,14 @@ void Notification::enterEventHook(QEnterEvent *e) {
 void Notification::leaveEventHook(QEvent *e) {
 	if (!_history) {
 		return;
+	}
+	if (_blurHovered) {
+		_blurHovered = false;
+		_a_blurOpacity.start(
+			[=] { update(); },
+			_a_blurOpacity.value(0.),
+			1.,
+			kBlurRevealDuration);
 	}
 	manager()->startAllHiding();
 	toggleActionButtons(false);

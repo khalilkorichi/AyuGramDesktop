@@ -10,6 +10,7 @@
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_ayu_utils.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "ayu/ui/ayu_userpic.h"
 #include "ayu/ayu_settings.h"
 #include "boxes/peer_list_box.h"
@@ -596,6 +597,83 @@ void BuildGhostEssentials(SectionBuilder &builder) {
 				container->lifetime());
 			AddSkip(container);
 			AddDividerText(container, tr::ayu_SuggestGhostModeBeforeViewingStoryDescription());
+
+			// AyuGram Unified: Stay Online (Per-Account)
+			AddSkip(container);
+			AddSubsectionTitle(
+				container,
+				rpl::single(u"Stay Online (Per-Account)"_q));
+
+			const auto resolveStayUserId = [=](uint64 id) {
+				return id ? id : controller->session().userId().bare;
+			};
+
+			const auto stayOnlineBtn = AddButtonWithIcon(
+				container,
+				rpl::single(u"Stay Online (Always Online)"_q),
+				st::settingsButtonNoIcon);
+			stayOnlineBtn->toggleOn(
+				state->selectedUserId.value()
+				| rpl::map([=](uint64 id) {
+					return AyuSettings::stayOnline(resolveStayUserId(id)).enabledValue();
+				}) | rpl::flatten_latest()
+			)->toggledValue(
+			) | rpl::filter([=](bool enabled) {
+				const auto uid = resolveStayUserId(state->selectedUserId.current());
+				return enabled != AyuSettings::stayOnline(uid).enabled();
+			}) | on_next([=](bool enabled) {
+				const auto uid = resolveStayUserId(state->selectedUserId.current());
+				AyuSettings::setStayOnlineEnabled(uid, enabled);
+				if (state->refreshCheckboxes) {
+					state->refreshCheckboxes();
+				}
+			}, container->lifetime());
+
+			const auto stayScheduleBtn = AddButtonWithIcon(
+				container,
+				rpl::single(u"Only during active hours schedule"_q),
+				st::settingsButtonNoIcon);
+			stayScheduleBtn->toggleOn(
+				state->selectedUserId.value()
+				| rpl::map([=](uint64 id) {
+					return AyuSettings::stayOnline(resolveStayUserId(id)).scheduleEnabledValue();
+				}) | rpl::flatten_latest()
+			)->toggledValue(
+			) | rpl::filter([=](bool enabled) {
+				const auto uid = resolveStayUserId(state->selectedUserId.current());
+				return enabled != AyuSettings::stayOnline(uid).scheduleEnabled();
+			}) | on_next([=](bool enabled) {
+				const auto uid = resolveStayUserId(state->selectedUserId.current());
+				AyuSettings::stayOnline(uid).setScheduleEnabled(enabled);
+			}, container->lifetime());
+
+			auto hoursLabel = state->selectedUserId.value(
+			) | rpl::map([=](uint64 id) {
+				auto &s = AyuSettings::stayOnline(resolveStayUserId(id));
+				return rpl::combine(
+					s.startHourValue(),
+					s.endHourValue()
+				) | rpl::map([](int start, int end) {
+					return u"%1:00 - %2:00"_q
+						.arg(start, 2, 10, QChar('0'))
+						.arg(end, 2, 10, QChar('0'));
+				});
+			}) | rpl::flatten_latest();
+
+			const auto hoursBtn = AddButtonWithLabel(
+				container,
+				rpl::single(u"Stay Online Active Hours"_q),
+				std::move(hoursLabel),
+				st::settingsButtonNoIcon);
+			hoursBtn->addClickHandler([=] {
+				const auto uid = resolveStayUserId(state->selectedUserId.current());
+				Ayu::PowerTools::ShowStayOnlineScheduleBox(controller, uid);
+			});
+
+			AddSkip(container);
+			AddDividerText(
+				container,
+				rpl::single(u"Keeps the selected account appearing online in the background even when minimized or using another account. Enabling Stay Online disables Ghost Mode's offline packets for this account."_q));
 
 			const auto showMenu = [=] {
 				state->menu = base::make_unique_q<Ui::PopupMenu>(

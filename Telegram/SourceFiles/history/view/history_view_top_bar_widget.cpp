@@ -136,6 +136,7 @@ TopBarWidget::TopBarWidget(
 , _sendNow(this, tr::lng_selected_send_now(), st::defaultActiveButton)
 , _delete(this, tr::lng_selected_delete(), st::defaultActiveButton)
 , _messageShot(this, tr::ayu_MessageShotTopBarText(), st::defaultActiveButton)
+, _bulkSend(this, rpl::single(u"Bulk DM"_q), st::defaultActiveButton)
 , _back(this, st::historyTopBarBack)
 , _cancelChoose(this, st::topBarCloseChoose)
 , _call(this, st::topBarCall)
@@ -154,6 +155,7 @@ TopBarWidget::TopBarWidget(
 	_sendNow->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 	_delete->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 	_messageShot->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
+	_bulkSend->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 
 	Lang::Updated(
 	) | rpl::on_next([=] {
@@ -168,6 +170,8 @@ TopBarWidget::TopBarWidget(
 	_delete->setWidthChangedCallback([=] { updateControlsGeometry(); });
 	_messageShot->setClickedCallback([=] { _messageShotSelection.fire({}); });
 	_messageShot->setWidthChangedCallback([=] { updateControlsGeometry(); });
+	_bulkSend->setClickedCallback([=] { _bulkSendSelection.fire({}); });
+	_bulkSend->setWidthChangedCallback([=] { updateControlsGeometry(); });
 	_clear->setClickedCallback([=] { _clearSelection.fire({}); });
 	_call->setClickedCallback([=] { call({}); });
 	_call->setAcceptBoth(true, true);
@@ -204,6 +208,11 @@ TopBarWidget::TopBarWidget(
 
 	_controller->window().unifiedHubModeValue(
 	) | rpl::on_next([=](bool) {
+		update();
+	}, lifetime());
+
+	Ayu::UnifiedHub::Manager::Instance().changes(
+	) | rpl::on_next([=] {
 		update();
 	}, lifetime());
 
@@ -885,6 +894,34 @@ void TopBarWidget::paintStatus(
 			availableWidth = std::max(0, availableWidth - shift);
 		}
 	}
+	if (const auto peer = _activeChat.key.peer()) {
+		const auto userId = static_cast<ID>(session().userId().bare);
+		const auto meta = Ayu::UnifiedHub::Manager::Instance().chatMeta(
+			userId,
+			peer->id);
+		if (!meta.crmTag.isEmpty() && availableWidth > 40) {
+			const auto tagText = st::dialogsDateFont->elided(
+				meta.crmTag,
+				std::min(120, std::max(0, availableWidth / 2)));
+			const auto tagW = st::dialogsDateFont->width(tagText) + 12;
+			const auto tagH = st::dialogsTextFont->height;
+			if (tagW > 0 && tagW < availableWidth) {
+				auto hq = PainterHighQualityEnabler(p);
+				const auto tagRect = QRect(left, top, tagW, tagH);
+				const auto tagColor = QColor(0xF5, 0x9E, 0x0B);
+				p.setPen(Qt::NoPen);
+				p.setBrush(QColor(tagColor.red(), tagColor.green(), tagColor.blue(), 42));
+				p.drawRoundedRect(tagRect, 5, 5);
+				p.setFont(st::dialogsDateFont);
+				p.setPen(tagColor);
+				p.drawText(tagRect, Qt::AlignCenter, tagText);
+				p.setFont(st::dialogsTextFont);
+				const auto shift = tagW + 6;
+				left += shift;
+				availableWidth = std::max(0, availableWidth - shift);
+			}
+		}
+	}
 	using Section = Dialogs::EntryState::Section;
 	const auto section = _activeChat.section;
 	if (section == Section::Replies || section == Section::SavedSublist) {
@@ -1254,8 +1291,9 @@ void TopBarWidget::updateControlsGeometry() {
 		+ (_sendNow->isHidden() ? 0 : _sendNow->contentWidth())
 		+ (_delete->isHidden() ? 0 : _delete->contentWidth())
 		+ (_messageShot->isHidden() ? 0 : _messageShot->contentWidth())
+		+ (_bulkSend->isHidden() ? 0 : _bulkSend->contentWidth())
 		+ _clear->width();
-	buttonsWidth += buttonsLeft + st::topBarActionSkip * 3;
+	buttonsWidth += buttonsLeft + st::topBarActionSkip * 4;
 
 	auto widthLeft = std::min(
 		width() - buttonsWidth,
@@ -1265,6 +1303,7 @@ void TopBarWidget::updateControlsGeometry() {
 	_sendNow->setFullWidth(buttonFullWidth);
 	_delete->setFullWidth(buttonFullWidth);
 	_messageShot->setFullWidth(buttonFullWidth);
+	_bulkSend->setFullWidth(buttonFullWidth);
 
 	selectedButtonsTop += (height() - _forward->height()) / 2;
 
@@ -1284,6 +1323,11 @@ void TopBarWidget::updateControlsGeometry() {
 	}
 
 	_messageShot->moveToLeft(buttonsLeft, selectedButtonsTop);
+	if (!_messageShot->isHidden()) {
+		buttonsLeft += _messageShot->width() + st::topBarActionSkip;
+	}
+
+	_bulkSend->moveToLeft(buttonsLeft, selectedButtonsTop);
 	{
 		const auto large = st::topBarActionButtonLargeRadius;
 		const auto &buttonSt = st::defaultActiveButton;
@@ -1295,6 +1339,7 @@ void TopBarWidget::updateControlsGeometry() {
 			_sendNow.data(),
 			_delete.data(),
 			_messageShot.data(),
+			_bulkSend.data(),
 		};
 		auto first = (Ui::RoundButton*)(nullptr);
 		auto last = (Ui::RoundButton*)(nullptr);
@@ -1453,6 +1498,7 @@ void TopBarWidget::updateControlsVisibility() {
 	_clear->setVisible(visible);
 	_delete->setVisible(_canDelete && visible);
 	_messageShot->setVisible(settings.showMessageShot() && visible);
+	_bulkSend->setVisible(canBulkSend() && visible);
 	_forward->setVisible(_canForward && visible);
 	_sendNow->setVisible(_canSendNow && visible);
 
@@ -1619,6 +1665,11 @@ void TopBarWidget::updateMembersShowArea() {
 	_membersShowArea->setGeometry(getMembersShowAreaGeometry());
 }
 
+bool TopBarWidget::canBulkSend() const {
+	const auto peer = _activeChat.key.peer();
+	return peer && (peer->isChat() || peer->isMegagroup());
+}
+
 bool TopBarWidget::showSelectedState() const {
 	const auto &settings = AyuSettings::getInstance();
 
@@ -1626,7 +1677,8 @@ bool TopBarWidget::showSelectedState() const {
 		&& (_canDelete
 			|| _canForward
 			|| _canSendNow
-			|| settings.showMessageShot());
+			|| settings.showMessageShot()
+			|| canBulkSend());
 }
 
 void TopBarWidget::showSelected(SelectedState state) {
@@ -1638,7 +1690,8 @@ void TopBarWidget::showSelected(SelectedState state) {
 	auto count = (!canDelete
 		&& !canForward
 		&& !canSendNow
-		&& !settings.showMessageShot()) ? 0 : state.count;
+		&& !settings.showMessageShot()
+		&& !canBulkSend()) ? 0 : state.count;
 	if (_selectedCount == count
 		&& _canDelete == canDelete
 		&& _canForward == canForward
@@ -1666,11 +1719,13 @@ void TopBarWidget::showSelected(SelectedState state) {
 		_sendNow->setNumbersText(_selectedCount);
 		_delete->setNumbersText(_selectedCount);
 		_messageShot->setNumbersText(_selectedCount);
+		_bulkSend->setNumbersText(_selectedCount);
 		if (!wasSelectedState) {
 			_forward->finishNumbersAnimation();
 			_sendNow->finishNumbersAnimation();
 			_delete->finishNumbersAnimation();
 			_messageShot->finishNumbersAnimation();
+			_bulkSend->finishNumbersAnimation();
 		}
 	}
 	if (visibilityChanged

@@ -21,8 +21,10 @@ namespace AyuWorker {
 namespace {
 
 constexpr auto kInterval = crl::time(3000);
+constexpr auto kStayOnlineHeartbeatSec = 45;
 
 std::unordered_map<ID, bool> state;
+std::unordered_map<ID, int> lastStayOnlineSent;
 
 void RunOnce();
 
@@ -61,6 +63,21 @@ void RunOnce() {
 				const auto id = session->userId().bare;
 				if (!state.contains(id)) {
 					state[id] = true;
+				}
+
+				const auto &stayOnline = AyuSettings::stayOnline(session);
+				if (stayOnline.isEffectiveActive()) {
+					const auto lastSent = lastStayOnlineSent.contains(id)
+						? lastStayOnlineSent[id]
+						: 0;
+					if (t - lastSent >= kStayOnlineHeartbeatSec) {
+						session->api().request(MTPaccount_UpdateStatus(
+							MTP_bool(false)
+						)).send();
+						lastStayOnlineSent[id] = t;
+						DEBUG_LOG(("[AyuGram] Stay Online heartbeat for account %1").arg(id));
+					}
+					continue;
 				}
 
 				const auto &ghost = AyuSettings::ghost(session);

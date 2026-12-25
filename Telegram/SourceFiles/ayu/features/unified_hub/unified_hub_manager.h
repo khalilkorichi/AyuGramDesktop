@@ -12,6 +12,8 @@
 
 #include <QtGui/QColor>
 #include <QtCore/QString>
+#include <map>
+#include <utility>
 #include <vector>
 
 class History;
@@ -32,6 +34,14 @@ namespace Ayu::UnifiedHub {
 	return PeerId(static_cast<uint64>(raw));
 }
 
+struct ChatMeta {
+	QString category;
+	QString crmTag;
+	QString crmNote;
+	int crmColor = -1;
+	bool pinned = false;
+};
+
 class Manager final {
 public:
 	static Manager &Instance();
@@ -48,6 +58,11 @@ public:
 	void toggleChat(ID userId, PeerId peerId);
 	void moveChat(ID userId, PeerId peerId, int delta);
 	void setChatColor(ID userId, PeerId peerId, int customColor);
+
+	[[nodiscard]] ChatMeta chatMeta(ID userId, PeerId peerId) const;
+	void setChatMeta(ID userId, PeerId peerId, const ChatMeta &meta);
+	void toggleChatPinned(ID userId, PeerId peerId);
+	[[nodiscard]] std::vector<QString> allCategories() const;
 
 	[[nodiscard]] Main::Account *resolveAccount(ID userId) const;
 	[[nodiscard]] Main::Session *resolveSession(ID userId) const;
@@ -77,6 +92,7 @@ private:
 
 	bool _initialized = false;
 	std::vector<UnifiedChatEntry> _entries;
+	std::map<std::pair<ID, ID>, ChatMeta> _meta;
 	rpl::event_stream<> _changes;
 	rpl::variable<int> _unreadCount = 0;
 	base::Timer _refreshTimer;

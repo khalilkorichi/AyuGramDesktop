@@ -73,9 +73,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h"
 
 #include <QtGui/QGuiApplication>
+#include <QtGui/QPen>
 #include <QtCore/QBuffer>
 
 // AyuGram includes
+#include "ayu/ayu_settings.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/ui/ayu_userpic.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
@@ -1011,6 +1013,15 @@ void SetupAccountsWrap(
 			p.setBrush(Qt::NoBrush);
 			AyuUserpic::PaintShape(p, rect);
 		}
+		if (AyuSettings::stayOnline(session).isEffectiveActive()) {
+			auto hq = PainterHighQualityEnabler(p);
+			const auto dot = 9;
+			const auto dx = skip + size - dot + 2;
+			const auto dy = skip + size - dot + 2;
+			p.setPen(QPen(st::windowBg->c, 1.5));
+			p.setBrush(QColor(0x22, 0xC5, 0x5E));
+			p.drawEllipse(dx, dy, dot, dot);
+		}
 	}, state->userpic.lifetime());
 
 	raw->setAcceptBoth(true);
@@ -1087,11 +1098,14 @@ Ui::RpWidget *AccountsList::addAccountButton() const {
 
 void AccountsList::setup() {
 	if (_controller->isPrimary()) {
+		const auto window = &_controller->window();
 		_outer->insert(
 			_outerIndex,
 			MakeUnifiedHubButton(_outer.get(), _controller, [=] {
+				crl::on_main(window, [=] {
+					window->openUnifiedHub();
+				});
 				_closeRequests.fire({});
-				_controller->window().openUnifiedHub();
 			}));
 		++_outerIndex;
 	}
@@ -1256,7 +1270,10 @@ void AccountsList::rebuild() {
 					return;
 				}
 				if (account == &_controller->session().account()) {
-					_controller->window().setUnifiedHubMode(false);
+					const auto window = &_controller->window();
+					crl::on_main(window, [=] {
+						window->setUnifiedHubMode(false);
+					});
 					_closeRequests.fire({});
 					return;
 				}

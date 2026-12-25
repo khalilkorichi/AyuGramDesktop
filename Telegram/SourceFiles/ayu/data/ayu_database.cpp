@@ -165,6 +165,39 @@ auto storage = make_storage(
 		make_column("pinnedOrder", &UnifiedChatEntry::pinnedOrder),
 		make_column("customColor", &UnifiedChatEntry::customColor),
 		make_column("entityCreateDate", &UnifiedChatEntry::entityCreateDate)
+	),
+	make_index(
+		"idx_unified_meta_userId_peerId",
+		column<UnifiedChatMeta>(&UnifiedChatMeta::userId),
+		column<UnifiedChatMeta>(&UnifiedChatMeta::peerId)),
+	make_table<UnifiedChatMeta>(
+		"UnifiedChatMeta",
+		make_column("fakeId", &UnifiedChatMeta::fakeId, primary_key().autoincrement()),
+		make_column("userId", &UnifiedChatMeta::userId),
+		make_column("peerId", &UnifiedChatMeta::peerId),
+		make_column("category", &UnifiedChatMeta::category),
+		make_column("crmTag", &UnifiedChatMeta::crmTag),
+		make_column("crmNote", &UnifiedChatMeta::crmNote),
+		make_column("crmColor", &UnifiedChatMeta::crmColor),
+		make_column("pinned", &UnifiedChatMeta::pinned)
+	),
+	make_index(
+		"idx_bulk_send_log_account_target",
+		column<BulkSendLog>(&BulkSendLog::accountUserId),
+		column<BulkSendLog>(&BulkSendLog::targetUserId)),
+	make_table<BulkSendLog>(
+		"BulkSendLog",
+		make_column("fakeId", &BulkSendLog::fakeId, primary_key().autoincrement()),
+		make_column("accountUserId", &BulkSendLog::accountUserId),
+		make_column("targetUserId", &BulkSendLog::targetUserId),
+		make_column("sentDate", &BulkSendLog::sentDate)
+	),
+	make_table<QuickReplySnippet>(
+		"QuickReplySnippet",
+		make_column("fakeId", &QuickReplySnippet::fakeId, primary_key().autoincrement()),
+		make_column("shortcut", &QuickReplySnippet::shortcut),
+		make_column("title", &QuickReplySnippet::title),
+		make_column("text", &QuickReplySnippet::text)
 	)
 );
 
@@ -785,6 +818,144 @@ void clearUnifiedChats() {
 		storage.remove_all<UnifiedChatEntry>();
 	} catch (const std::exception &ex) {
 		LOG(("Failed to clear unified chats: %1").arg(ex.what()));
+	}
+}
+
+std::vector<UnifiedChatMeta> getAllUnifiedChatMeta() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.get_all<UnifiedChatMeta>();
+	} catch (const std::exception &ex) {
+		LOG(("Failed to get unified chat meta: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void upsertUnifiedChatMeta(const UnifiedChatMeta &meta) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.remove_all<UnifiedChatMeta>(
+			where(
+				c(&UnifiedChatMeta::userId) == meta.userId
+				and c(&UnifiedChatMeta::peerId) == meta.peerId
+			)
+		);
+		storage.insert(meta);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to upsert unified chat meta: %1").arg(ex.what()));
+	}
+}
+
+void removeUnifiedChatMeta(ID userId, ID peerId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<UnifiedChatMeta>(
+			where(
+				c(&UnifiedChatMeta::userId) == userId
+				and c(&UnifiedChatMeta::peerId) == peerId
+			)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to remove unified chat meta: %1").arg(ex.what()));
+	}
+}
+
+bool hasBulkSentTo(ID accountUserId, ID targetUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return !storage.select(
+			columns(column<BulkSendLog>(&BulkSendLog::fakeId)),
+			where(
+				c(&BulkSendLog::accountUserId) == accountUserId
+				and c(&BulkSendLog::targetUserId) == targetUserId
+			),
+			limit(1)
+		).empty();
+	} catch (const std::exception &ex) {
+		LOG(("Failed to query BulkSendLog: %1").arg(ex.what()));
+		return false;
+	}
+}
+
+int countBulkSentSince(ID accountUserId, int sinceUnixTime) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return static_cast<int>(storage.count<BulkSendLog>(
+			where(
+				c(&BulkSendLog::accountUserId) == accountUserId
+				and c(&BulkSendLog::sentDate) >= sinceUnixTime
+			)
+		));
+	} catch (const std::exception &ex) {
+		LOG(("Failed to count BulkSendLog: %1").arg(ex.what()));
+		return 0;
+	}
+}
+
+void addBulkSendLog(const BulkSendLog &entry) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.insert(entry);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to insert BulkSendLog: %1").arg(ex.what()));
+	}
+}
+
+void clearBulkSendLogs(ID accountUserId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove_all<BulkSendLog>(
+			where(c(&BulkSendLog::accountUserId) == accountUserId)
+		);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to clear BulkSendLog: %1").arg(ex.what()));
+	}
+}
+
+std::vector<QuickReplySnippet> getAllQuickReplies() {
+	std::lock_guard lock(databaseMutex);
+	try {
+		return storage.get_all<QuickReplySnippet>(
+			order_by(&QuickReplySnippet::fakeId).asc());
+	} catch (const std::exception &ex) {
+		LOG(("Failed to get quick replies: %1").arg(ex.what()));
+		return {};
+	}
+}
+
+void addQuickReply(const QuickReplySnippet &snippet) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.begin_transaction();
+		storage.insert(snippet);
+		storage.commit();
+	} catch (const std::exception &ex) {
+		try {
+			storage.rollback();
+		} catch (...) {
+		}
+		LOG(("Failed to add quick reply: %1").arg(ex.what()));
+	}
+}
+
+void removeQuickReply(ID fakeId) {
+	std::lock_guard lock(databaseMutex);
+	try {
+		storage.remove<QuickReplySnippet>(fakeId);
+	} catch (const std::exception &ex) {
+		LOG(("Failed to remove quick reply: %1").arg(ex.what()));
 	}
 }
 

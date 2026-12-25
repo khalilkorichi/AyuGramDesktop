@@ -88,6 +88,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/bulk_send/bulk_send_manager.h"
+#include "ayu/ui/bulk_send/bulk_send_box.h"
+#include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "ayu/ui/settings/settings_main.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "boxes/abstract_box.h"
@@ -975,6 +978,66 @@ void MainMenu::setupMenu() {
 		) | rpl::on_next([=](bool enabled) {
 			AyuSettings::getInstance().setStreamerMode(enabled);
 		}, streamerModeToggle->lifetime());
+	}
+
+	// AyuGram Unified power tools in drawer
+	{
+		const auto session = &controller->session();
+		const auto uid = session->userId().bare;
+
+		const auto stayOnlineToggle = addAction(
+			rpl::single(u"Stay Online"_q),
+			{ &st::menuIconProfile }
+		)->toggleOn(AyuSettings::stayOnline(session).enabledValue());
+
+		stayOnlineToggle->toggledChanges(
+		) | rpl::filter([=](bool enabled) {
+			return enabled != AyuSettings::stayOnline(uid).enabled();
+		}) | rpl::on_next([=](bool enabled) {
+			AyuSettings::setStayOnlineEnabled(uid, enabled);
+		}, stayOnlineToggle->lifetime());
+
+		const auto blurToggle = addAction(
+			rpl::single(u"Blur Notifications"_q),
+			{ &st::menuIconNotifications }
+		)->toggleOn(settings.notificationBlurEnabledValue());
+
+		blurToggle->toggledChanges(
+		) | rpl::filter([](bool enabled) {
+			return enabled != AyuSettings::getInstance().notificationBlurEnabled();
+		}) | rpl::on_next([](bool enabled) {
+			AyuSettings::getInstance().setNotificationBlurEnabled(enabled);
+		}, blurToggle->lifetime());
+
+		addAction(
+			rpl::single(u"Quick Replies"_q),
+			{ &st::menuIconEdit }
+		)->setClickedCallback([=] {
+			Ayu::PowerTools::ShowQuickRepliesBox(controller);
+		});
+
+		addAction(
+			rpl::single(u"Account Health"_q),
+			{ &st::menuIconSettings }
+		)->setClickedCallback([=] {
+			Ayu::PowerTools::ShowAccountHealthBox(controller);
+		});
+
+		auto bulkText = Ayu::BulkSend::Manager::Instance().statusValue(
+		) | rpl::map([](const Ayu::BulkSend::StatusSnapshot &s) {
+			if (s.total > 0 && (s.state == Ayu::BulkSend::JobState::Running
+				|| s.state == Ayu::BulkSend::JobState::Paused
+				|| s.state == Ayu::BulkSend::JobState::FloodWait)) {
+				return u"Bulk DM (%1/%2)"_q.arg(s.sent).arg(s.total);
+			}
+			return u"Bulk DM Tracker"_q;
+		});
+		addAction(
+			std::move(bulkText),
+			{ &st::menuIconAddToFolder }
+		)->setClickedCallback([=] {
+			Ayu::BulkSend::ShowBulkSendProgressBox(controller);
+		});
 	}
 }
 

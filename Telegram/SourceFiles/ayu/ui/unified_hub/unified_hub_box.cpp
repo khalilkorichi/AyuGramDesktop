@@ -232,4 +232,86 @@ void ShowUnifiedHubBox(not_null<Window::SessionController*> controller) {
 	}));
 }
 
+void ShowChatCrmBox(
+		not_null<Window::SessionController*> controller,
+		ID userId,
+		PeerId peerId) {
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		auto &manager = Manager::Instance();
+		const auto peer = manager.resolvePeer(userId, peerId);
+		const auto title = peer ? peer->name() : u"Chat"_q;
+		const auto current = manager.chatMeta(userId, peerId);
+
+		box->setTitle(rpl::single(u"CRM & Sub-Hub — %1"_q.arg(title)));
+		box->setWidth(st::boxWidth);
+
+		const auto container = box->verticalLayout();
+
+		container->add(
+			object_ptr<Ui::FlatLabel>(
+				container,
+				u"Sub-Hub Folder (e.g. VIP, Work, Follow-up):"_q,
+				st::boxLabel),
+			QMargins(16, 8, 16, 4));
+		const auto categoryField = container->add(
+			object_ptr<Ui::InputField>(
+				container,
+				st::defaultInputField,
+				rpl::single(u"VIP / Work / Follow-up"_q),
+				current.category),
+			QMargins(16, 0, 16, 10));
+
+		container->add(
+			object_ptr<Ui::FlatLabel>(
+				container,
+				u"CRM Tag (shown in chat list & top bar):"_q,
+				st::boxLabel),
+			QMargins(16, 4, 16, 4));
+		const auto tagField = container->add(
+			object_ptr<Ui::InputField>(
+				container,
+				st::defaultInputField,
+				rpl::single(u"Interested / Paid / Pending..."_q),
+				current.crmTag),
+			QMargins(16, 0, 16, 10));
+
+		container->add(
+			object_ptr<Ui::FlatLabel>(
+				container,
+				u"Private Local Note:"_q,
+				st::boxLabel),
+			QMargins(16, 4, 16, 4));
+		const auto noteField = container->add(
+			object_ptr<Ui::InputField>(
+				container,
+				st::defaultInputField,
+				Ui::InputField::Mode::MultiLine,
+				rpl::single(u"Write private local note..."_q),
+				current.crmNote),
+			QMargins(16, 0, 16, 10));
+
+		const auto pinnedCheck = container->add(
+			object_ptr<Ui::Checkbox>(
+				container,
+				u"Pin chat to top of Unified Hub"_q,
+				current.pinned,
+				st::defaultCheckbox),
+			QMargins(16, 6, 16, 12));
+
+		box->addButton(tr::lng_settings_save(), [=] {
+			ChatMeta updated;
+			updated.category = categoryField->getLastText();
+			updated.crmTag = tagField->getLastText();
+			updated.crmNote = noteField->getLastText();
+			updated.crmColor = current.crmColor;
+			updated.pinned = pinnedCheck->checked();
+			Manager::Instance().setChatMeta(userId, peerId, updated);
+			box->closeBox();
+		});
+		box->addButton(tr::lng_cancel(), [=] {
+			box->closeBox();
+		});
+	}));
+}
+
 } // namespace Ayu::UnifiedHub

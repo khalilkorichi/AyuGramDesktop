@@ -236,6 +236,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/features/filters/filters_cache_controller.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/features/message_shot/message_shot.h"
+#include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "boxes/abstract_box.h"
 
@@ -1291,6 +1292,10 @@ HistoryWidget::HistoryWidget(
 	_topBar->messageShotSelectionRequest(
 	) | rpl::on_next([=] {
 		messageShotSelected();
+	}, _topBar->lifetime());
+	_topBar->bulkSendSelectionRequest(
+	) | rpl::on_next([=] {
+		bulkSendSelected();
 	}, _topBar->lifetime());
 	_topBar->clearSelectionRequest(
 	) | rpl::on_next([=] {
@@ -11573,6 +11578,17 @@ void HistoryWidget::messageShotSelected() {
 
 	AyuFeatures::MessageShot::Wrapper(
 		_list.data(),
+		[=] { clearSelected(); });
+}
+
+void HistoryWidget::bulkSendSelected() {
+	if (!_list) {
+		return;
+	}
+
+	Ayu::BulkSend::OpenFromSelection(
+		controller(),
+		_list->getSelectedItems(),
 		[=] { clearSelected(); });
 }
 

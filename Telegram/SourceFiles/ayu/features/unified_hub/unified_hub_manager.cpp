@@ -61,6 +61,18 @@ void Manager::initialize() {
 		}
 		return a.fakeId < b.fakeId;
 	});
+
+	_meta.clear();
+	for (const auto &row : AyuDatabase::getAllUnifiedChatMeta()) {
+		_meta[{ row.userId, row.peerId }] = ChatMeta{
+			.category = QString::fromStdString(row.category),
+			.crmTag = QString::fromStdString(row.crmTag),
+			.crmNote = QString::fromStdString(row.crmNote),
+			.crmColor = row.crmColor,
+			.pinned = row.pinned,
+		};
+	}
+
 	refreshUnreadCount();
 	_refreshTimer.callEach(kUnreadRefreshInterval);
 }
@@ -158,6 +170,64 @@ void Manager::setChatColor(ID userId, PeerId peerId, int customColor) {
 			return;
 		}
 	}
+}
+
+ChatMeta Manager::chatMeta(ID userId, PeerId peerId) const {
+	const auto it = _meta.find({ userId, RawFromPeerId(peerId) });
+	return (it != _meta.end()) ? it->second : ChatMeta{};
+}
+
+void Manager::setChatMeta(ID userId, PeerId peerId, const ChatMeta &meta) {
+	if (!userId || !peerId) {
+		return;
+	}
+	const auto rawPeer = RawFromPeerId(peerId);
+	if (meta.category.trimmed().isEmpty()
+		&& meta.crmTag.trimmed().isEmpty()
+		&& meta.crmNote.trimmed().isEmpty()
+		&& meta.crmColor < 0
+		&& !meta.pinned) {
+		_meta.erase({ userId, rawPeer });
+		AyuDatabase::removeUnifiedChatMeta(userId, rawPeer);
+	} else {
+		auto clean = meta;
+		clean.category = clean.category.trimmed();
+		clean.crmTag = clean.crmTag.trimmed();
+		clean.crmNote = clean.crmNote.trimmed();
+		_meta[{ userId, rawPeer }] = clean;
+
+		UnifiedChatMeta dbRow;
+		dbRow.userId = userId;
+		dbRow.peerId = rawPeer;
+		dbRow.category = clean.category.toStdString();
+		dbRow.crmTag = clean.crmTag.toStdString();
+		dbRow.crmNote = clean.crmNote.toStdString();
+		dbRow.crmColor = clean.crmColor;
+		dbRow.pinned = clean.pinned;
+		AyuDatabase::upsertUnifiedChatMeta(dbRow);
+	}
+	_changes.fire({});
+}
+
+void Manager::toggleChatPinned(ID userId, PeerId peerId) {
+	auto meta = chatMeta(userId, peerId);
+	meta.pinned = !meta.pinned;
+	setChatMeta(userId, peerId, meta);
+}
+
+std::vector<QString> Manager::allCategories() const {
+	std::vector<QString> result;
+	for (const auto &entry : _entries) {
+		const auto it = _meta.find({ entry.userId, entry.peerId });
+		if (it == _meta.end() || it->second.category.isEmpty()) {
+			continue;
+		}
+		if (std::find(result.begin(), result.end(), it->second.category)
+			== result.end()) {
+			result.push_back(it->second.category);
+		}
+	}
+	return result;
 }
 
 void Manager::persistOrder() {

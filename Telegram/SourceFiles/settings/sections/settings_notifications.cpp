@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/sections/settings_notifications.h"
 
 #include "api/api_authorizations.h"
+#include "ayu/ayu_settings.h"
+#include <array>
 #include "api/api_reactions_notify_settings.h"
 #include "api/api_ringtones.h"
 #include "apiwrap.h"
@@ -1629,6 +1631,100 @@ void BuildSystemIntegrationAndAdvancedSection(SectionBuilder &builder) {
 			position->setCount(section + 1);
 		}, countSlider->lifetime());
 		Ui::AddSkip(advancedWrap, st::settingsCheckboxesSkip);
+
+		// AyuGram Unified: Notification Privacy Blur
+		Ui::AddDivider(advancedWrap);
+		Ui::AddSkip(advancedWrap, st::settingsCheckboxesSkip);
+		Ui::AddSubsectionTitle(
+			advancedWrap,
+			rpl::single(u"Notification Privacy Blur (Hover to Reveal)"_q));
+
+		auto &ayu = AyuSettings::getInstance();
+		const auto blurMaster = advancedWrap->add(object_ptr<Ui::SettingsButton>(
+			advancedWrap,
+			rpl::single(u"Blur desktop notification popups"_q),
+			st::settingsButtonNoIcon
+		))->toggleOn(ayu.notificationBlurEnabledValue());
+
+		blurMaster->toggledChanges(
+		) | rpl::on_next([](bool checked) {
+			AyuSettings::getInstance().setNotificationBlurEnabled(checked);
+		}, blurMaster->lifetime());
+
+		const auto blurOptionsSlide = advancedWrap->add(
+			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+				advancedWrap,
+				object_ptr<Ui::VerticalLayout>(advancedWrap)));
+		const auto blurBox = blurOptionsSlide->entity();
+
+		const auto addBlurCheck = [&](
+				const QString &label,
+				bool initial,
+				Fn<void(bool)> onChange) {
+			const auto cb = blurBox->add(
+				object_ptr<Ui::Checkbox>(
+					blurBox,
+					label,
+					initial,
+					st::defaultCheckbox),
+				st::settingsSendTypePadding);
+			cb->checkedChanges(
+			) | rpl::on_next(std::move(onChange), cb->lifetime());
+		};
+
+		addBlurCheck(
+			u"Blur sender name"_q,
+			ayu.notificationBlurName(),
+			[](bool v) { AyuSettings::getInstance().setNotificationBlurName(v); });
+		addBlurCheck(
+			u"Blur sender photo (avatar)"_q,
+			ayu.notificationBlurAvatar(),
+			[](bool v) { AyuSettings::getInstance().setNotificationBlurAvatar(v); });
+		addBlurCheck(
+			u"Blur message text"_q,
+			ayu.notificationBlurMessage(),
+			[](bool v) { AyuSettings::getInstance().setNotificationBlurMessage(v); });
+		addBlurCheck(
+			u"Auto-blur when Streamer Mode is active"_q,
+			ayu.notificationBlurInStreamerMode(),
+			[](bool v) { AyuSettings::getInstance().setNotificationBlurInStreamerMode(v); });
+
+		Ui::AddSkip(blurBox, st::settingsCheckboxesSkip);
+		Ui::AddSubsectionTitle(
+			blurBox,
+			rpl::single(u"Blur Intensity (px)"_q));
+
+		const std::array<int, 5> kBlurSteps = { 4, 8, 12, 18, 24 };
+		const auto blurSlider = blurBox->add(
+			object_ptr<Ui::SettingsSlider>(blurBox, st::settingsSlider),
+			st::settingsBigScalePadding);
+		auto activeBlurIdx = 2;
+		const auto curRadius = ayu.notificationBlurRadius();
+		for (auto i = 0; i < int(kBlurSteps.size()); ++i) {
+			blurSlider->addSection(QString::number(kBlurSteps[i]));
+			if (curRadius >= kBlurSteps[i]) {
+				activeBlurIdx = i;
+			}
+		}
+		blurSlider->setActiveSectionFast(activeBlurIdx);
+		blurSlider->sectionActivated(
+		) | rpl::on_next([kBlurSteps](int idx) {
+			if (idx >= 0 && idx < int(kBlurSteps.size())) {
+				AyuSettings::getInstance().setNotificationBlurRadius(
+					kBlurSteps[idx]);
+			}
+		}, blurSlider->lifetime());
+
+		Ui::AddSkip(blurBox, st::settingsCheckboxesSkip);
+
+		blurOptionsSlide->toggleOn(
+			rpl::combine(
+				ayu.notificationBlurEnabledValue(),
+				ayu.notificationBlurInStreamerModeValue()
+			) | rpl::map([](bool enabled, bool inStreamer) {
+				return enabled || inStreamer;
+			}));
+		blurOptionsSlide->finishAnimating();
 
 		if (Core::App().settings().nativeNotifications()) {
 			advancedSlide->hide(anim::type::instant);

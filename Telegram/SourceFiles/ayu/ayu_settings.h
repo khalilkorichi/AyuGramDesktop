@@ -185,6 +185,41 @@ private:
 void to_json(nlohmann::json &j, const GhostModeAccountSettings &s);
 void from_json(const nlohmann::json &j, GhostModeAccountSettings &s);
 
+class StayOnlineAccountSettings {
+public:
+	StayOnlineAccountSettings() = default;
+
+	[[nodiscard]] bool enabled() const { return _enabled.current(); }
+	[[nodiscard]] bool scheduleEnabled() const { return _scheduleEnabled.current(); }
+	[[nodiscard]] int startHour() const { return _startHour.current(); }
+	[[nodiscard]] int endHour() const { return _endHour.current(); }
+	[[nodiscard]] bool isEffectiveActive() const;
+
+	void setEnabled(bool val);
+	void setScheduleEnabled(bool val);
+	void setStartHour(int val);
+	void setEndHour(int val);
+
+	[[nodiscard]] rpl::producer<bool> enabledValue() const { return _enabled.value(); }
+	[[nodiscard]] rpl::producer<bool> enabledChanges() const { return _enabled.changes(); }
+	[[nodiscard]] rpl::producer<bool> scheduleEnabledValue() const { return _scheduleEnabled.value(); }
+	[[nodiscard]] rpl::producer<int> startHourValue() const { return _startHour.value(); }
+	[[nodiscard]] rpl::producer<int> endHourValue() const { return _endHour.value(); }
+
+	friend void to_json(nlohmann::json &j, const StayOnlineAccountSettings &s);
+	friend void from_json(const nlohmann::json &j, StayOnlineAccountSettings &s);
+
+private:
+	rpl::variable<bool> _enabled = false;
+	rpl::variable<bool> _scheduleEnabled = false;
+	rpl::variable<int> _startHour = 9;
+	rpl::variable<int> _endHour = 23;
+
+};
+
+void to_json(nlohmann::json &j, const StayOnlineAccountSettings &s);
+void from_json(const nlohmann::json &j, StayOnlineAccountSettings &s);
+
 class MessageShotSettings {
 public:
 	[[nodiscard]] bool showBackground() const { return _showBackground.current(); }
@@ -263,6 +298,12 @@ public:
 	[[nodiscard]] static GhostModeAccountSettings &ghost(not_null<Main::Session*> session);
 	[[nodiscard]] static GhostModeAccountSettings &ghost(uint64 userId);
 	[[nodiscard]] static GhostModeAccountSettings &ghost();
+
+	[[nodiscard]] static StayOnlineAccountSettings &stayOnline(not_null<Main::Session*> session);
+	[[nodiscard]] static StayOnlineAccountSettings &stayOnline(uint64 userId);
+	[[nodiscard]] static StayOnlineAccountSettings &stayOnline();
+	static void setStayOnlineEnabled(uint64 userId, bool enabled);
+	static void disableStayOnlineIfActive(uint64 userId);
 
 	[[nodiscard]] bool useGlobalGhostMode() const { return _useGlobalGhostMode.current(); }
 	void setUseGlobalGhostMode(bool val);
@@ -368,6 +409,14 @@ public:
 	[[nodiscard]] int avatarCorners() const { return _avatarCorners.current(); }
 	[[nodiscard]] bool singleCornerRadius() const { return _singleCornerRadius.current(); }
 	[[nodiscard]] bool streamerMode() const { return _streamerMode.current(); }
+	[[nodiscard]] bool notificationBlurEnabled() const { return _notificationBlurEnabled.current(); }
+	[[nodiscard]] bool notificationBlurName() const { return _notificationBlurName.current(); }
+	[[nodiscard]] bool notificationBlurAvatar() const { return _notificationBlurAvatar.current(); }
+	[[nodiscard]] bool notificationBlurMessage() const { return _notificationBlurMessage.current(); }
+	[[nodiscard]] int notificationBlurRadius() const { return _notificationBlurRadius.current(); }
+	[[nodiscard]] bool notificationBlurInStreamerMode() const { return _notificationBlurInStreamerMode.current(); }
+	[[nodiscard]] bool isNotificationBlurEffective() const;
+	[[nodiscard]] bool unifiedAutoSortByActivity() const { return _unifiedAutoSortByActivity.current(); }
 
 	void setSaveDeletedMessages(bool val);
 	void setSaveMessagesHistory(bool val);
@@ -460,6 +509,13 @@ public:
 	void setAvatarCorners(int val);
 	void setSingleCornerRadius(bool val);
 	void setStreamerMode(bool val);
+	void setNotificationBlurEnabled(bool val);
+	void setNotificationBlurName(bool val);
+	void setNotificationBlurAvatar(bool val);
+	void setNotificationBlurMessage(bool val);
+	void setNotificationBlurRadius(int val);
+	void setNotificationBlurInStreamerMode(bool val);
+	void setUnifiedAutoSortByActivity(bool val);
 
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeValue() const { return _useGlobalGhostMode.value(); }
 	[[nodiscard]] rpl::producer<bool> useGlobalGhostModeChanges() const { return _useGlobalGhostMode.changes(); }
@@ -645,6 +701,13 @@ public:
 	[[nodiscard]] rpl::producer<bool> singleCornerRadiusChanges() const { return _singleCornerRadius.changes(); }
 	[[nodiscard]] rpl::producer<bool> streamerModeValue() const { return _streamerMode.value(); }
 	[[nodiscard]] rpl::producer<bool> streamerModeChanges() const { return _streamerMode.changes(); }
+	[[nodiscard]] rpl::producer<bool> notificationBlurEnabledValue() const { return _notificationBlurEnabled.value(); }
+	[[nodiscard]] rpl::producer<bool> notificationBlurNameValue() const { return _notificationBlurName.value(); }
+	[[nodiscard]] rpl::producer<bool> notificationBlurAvatarValue() const { return _notificationBlurAvatar.value(); }
+	[[nodiscard]] rpl::producer<bool> notificationBlurMessageValue() const { return _notificationBlurMessage.value(); }
+	[[nodiscard]] rpl::producer<int> notificationBlurRadiusValue() const { return _notificationBlurRadius.value(); }
+	[[nodiscard]] rpl::producer<bool> notificationBlurInStreamerModeValue() const { return _notificationBlurInStreamerMode.value(); }
+	[[nodiscard]] rpl::producer<bool> unifiedAutoSortByActivityValue() const { return _unifiedAutoSortByActivity.value(); }
 
 	friend void to_json(nlohmann::json &j, const AyuSettings &s);
 	friend void from_json(const nlohmann::json &j, AyuSettings &s);
@@ -746,9 +809,17 @@ private:
 	rpl::variable<int> _avatarCorners = 23;
 	rpl::variable<bool> _singleCornerRadius = false;
 	rpl::variable<bool> _streamerMode = false;
+	rpl::variable<bool> _notificationBlurEnabled = false;
+	rpl::variable<bool> _notificationBlurName = true;
+	rpl::variable<bool> _notificationBlurAvatar = true;
+	rpl::variable<bool> _notificationBlurMessage = true;
+	rpl::variable<int> _notificationBlurRadius = 10;
+	rpl::variable<bool> _notificationBlurInStreamerMode = true;
+	rpl::variable<bool> _unifiedAutoSortByActivity = true;
 
 	rpl::variable<bool> _useGlobalGhostMode = true;
 	std::map<uint64, std::unique_ptr<GhostModeAccountSettings>> _ghostAccounts;
+	std::map<uint64, std::unique_ptr<StayOnlineAccountSettings>> _stayOnlineAccounts;
 
 	MessageShotSettings _messageShotSettings;
 

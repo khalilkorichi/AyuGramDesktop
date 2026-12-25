@@ -78,4 +78,17 @@ void updateUnifiedChatOrder(ID userId, ID peerId, int pinnedOrder);
 void updateUnifiedChatColor(ID userId, ID peerId, int customColor);
 void clearUnifiedChats();
 
+[[nodiscard]] std::vector<UnifiedChatMeta> getAllUnifiedChatMeta();
+void upsertUnifiedChatMeta(const UnifiedChatMeta &meta);
+void removeUnifiedChatMeta(ID userId, ID peerId);
+
+[[nodiscard]] bool hasBulkSentTo(ID accountUserId, ID targetUserId);
+[[nodiscard]] int countBulkSentSince(ID accountUserId, int sinceUnixTime);
+void addBulkSendLog(const BulkSendLog &entry);
+void clearBulkSendLogs(ID accountUserId);
+
+[[nodiscard]] std::vector<QuickReplySnippet> getAllQuickReplies();
+void addQuickReply(const QuickReplySnippet &snippet);
+void removeQuickReply(ID fakeId);
+
 } // namespace AyuDatabase

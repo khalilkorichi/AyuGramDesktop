@@ -145,6 +145,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/message_shot/message_shot.h"
+#include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "base/unixtime.h"
 
 
@@ -517,6 +518,13 @@ ChatWidget::ChatWidget(
 	_topBar->messageShotSelectionRequest(
 	) | rpl::on_next([=] {
 		AyuFeatures::MessageShot::Wrapper(_inner, [=] { clearSelected(); });
+	}, _topBar->lifetime());
+	_topBar->bulkSendSelectionRequest(
+	) | rpl::on_next([=] {
+		Ayu::BulkSend::OpenFromSelection(
+			this->controller(),
+			_inner->getSelectedIds(),
+			[=] { clearSelected(); });
 	}, _topBar->lifetime());
 	_topBar->forwardSelectionRequest(
 	) | rpl::on_next([=] {
