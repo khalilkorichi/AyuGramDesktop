@@ -170,10 +170,13 @@ jobs:
 
       - name: Configure and build AyuGramUnified
         run: |
+          mkdir D:\out
+          mklink /d %TBUILD%\%REPO_NAME%\out D:\out
+          set "PATH=%TBUILD%\ThirdParty\Ninja;%PATH%"
           cd %TBUILD%\%REPO_NAME%\Telegram
 
           call configure.bat ^
-          x64 ^
+          -G "Ninja Multi-Config" ^
           -D TDESKTOP_API_ID=2040 ^
           -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
           -D CMAKE_CONFIGURATION_TYPES=%BUILD_CONFIG% ^
@@ -182,7 +185,7 @@ jobs:
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
 
-          cmake --build ..\out --config %BUILD_CONFIG% --target Telegram --parallel
+          cmake --build ..\out --config %BUILD_CONFIG% --target Telegram --parallel 3
 
       - name: Package portable isolated build
         shell: pwsh
