@@ -2083,6 +2083,7 @@ win:
     echo pub use ::tmath_c;>> src\\lib.rs
     echo pub use ::tmarkdown_c;>> src\\lib.rs
     cargo add --path ..\\tlottie --features c-api
+    python -c "p='../wallet-engine/Cargo.toml'; s=open(p,'r',encoding='utf-8').read().replace('=1.0.229','1.0.230'); open(p,'w',encoding='utf-8').write(s)"
     cargo add --path ..\\wallet-engine
     cargo add --path ..\\tinyasr --features c-api
     cargo add --path ..\\tinylid --features c-api
