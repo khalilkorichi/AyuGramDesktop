@@ -1,0 +1,125 @@
+name: Export Prebuilt Win64 Libs Cache (One-Shot)
+
+on:
+  push:
+    branches:
+      - unified-hub
+    paths:
+      - '.github/workflows/export-libs.yml'
+  workflow_dispatch:
+
+jobs:
+  export-cache:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Prepare D:\TBuild symlink
+        shell: cmd
+        run: |
+          mkdir D:\TBuild\Libraries\win64
+          mkdir D:\TBuild\ThirdParty
+          mkdir D:\pkg
+          mklink /d %GITHUB_WORKSPACE%\TBuild D:\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Restore Win64 Libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: Windows-x64-libs-0f8c1581d5c26988160cb2139d7bbc01bdc78d8b18d9d437f622c399191a11bc
+          restore-keys: Windows-x64-libs-
+
+      - name: Restore ThirdParty tools cache
+        id: cache-tp
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: Windows-X64-third-party-0f8c1581d5c26988160cb2139d7bbc01bdc78d8b18d9d437f622c399191a11bc
+          restore-keys: Windows-X64-third-party-
+
+      - name: Prune intermediate build files and pack archives
+        shell: pwsh
+        run: |
+          $libs = "D:\TBuild\Libraries\win64"
+          $tp = "D:\TBuild\ThirdParty"
+          if (-not (Test-Path "$libs\Qt-6.12.0")) {
+            Write-Error "Libraries cache did not restore Qt-6.12.0!"
+            exit 1
+          }
+
+          Write-Host "=== Sizes BEFORE prune ==="
+          Get-ChildItem $libs -Directory | ForEach-Object {
+            $sz = (Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB
+            Write-Host ("{0,-24} {1,9:N1} MB" -f $_.Name, $sz)
+          }
+
+          # Remove huge raw build/source trees that Telegram CMake never reads
+          Remove-Item "$libs\qt_6.12.0" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$libs\tdesktop_rust\target" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$libs\tg_owt\out\CMakeFiles" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$libs\tde2e\out\Debug\CMakeFiles" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Remove all .git directories inside Libraries\win64
+          Get-ChildItem $libs -Directory -Filter ".git" -Recurse -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Remove intermediate object/tlog files outside Qt-6.12.0
+          $qtPrefix = "$libs\Qt-6.12.0\"
+          Get-ChildItem $libs -Recurse -File -Include *.obj,*.o,*.tlog,*.idb,*.ipch,*.ilk,*.lastbuildstate,*.pdb -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.FullName.StartsWith($qtPrefix, [System.StringComparison]::OrdinalIgnoreCase) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+          Write-Host "=== Sizes AFTER prune ==="
+          $totalMb = 0
+          Get-ChildItem $libs -Directory | ForEach-Object {
+            $sz = (Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB
+            $totalMb += $sz
+            Write-Host ("{0,-24} {1,9:N1} MB" -f $_.Name, $sz)
+          }
+          Write-Host ("TOTAL Libraries\win64: {0:N1} MB" -f $totalMb)
+
+          # Compress win64-libs with zstd (multi-threaded if zstd.exe exists)
+          $zstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
+          $zstd = if ($zstdCmd) { $zstdCmd.Source } else { $null }
+          if (-not $zstd -and (Test-Path "C:\Program Files\Git\usr\bin\zstd.exe")) { $zstd = "C:\Program Files\Git\usr\bin\zstd.exe" }
+          if (-not $zstd -and (Test-Path "C:\msys64\usr\bin\zstd.exe")) { $zstd = "C:\msys64\usr\bin\zstd.exe" }
+
+          if ($zstd) {
+            Write-Host "Packing with multi-threaded zstd: $zstd"
+            cmd /c "tar -C D:\TBuild\Libraries -cf - win64 | `"$zstd`" -T0 -3 -o D:\pkg\win64-libs.tar.zst"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path "$tp\rust") {
+              cmd /c "tar -C D:\TBuild\ThirdParty -cf - rust | `"$zstd`" -T0 -3 -o D:\pkg\thirdparty-rust.tar.zst"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host "Packing with bsdtar --zstd"
+            tar -C D:\TBuild\Libraries --zstd -cf D:\pkg\win64-libs.tar.zst win64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path "$tp\rust") {
+              tar -C D:\TBuild\ThirdParty --zstd -cf D:\pkg\thirdparty-rust.tar.zst rust
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+          Get-ChildItem D:\pkg | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload win64-libs archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-libs-prebuilt
+          path: D:\pkg\win64-libs.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload thirdparty-rust archive
+        if: hashFiles('D:\pkg\thirdparty-rust.tar.zst') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: thirdparty-rust-prebuilt
+          path: D:\pkg\thirdparty-rust.tar.zst
+          compression-level: 0
+          retention-days: 1
