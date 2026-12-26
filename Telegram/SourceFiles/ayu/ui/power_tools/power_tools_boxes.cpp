@@ -28,7 +28,9 @@
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
+#include "settings/settings_common.h"
 #include "ui/layers/generic_box.h"
+#include "ui/widgets/box_content_divider.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
@@ -40,6 +42,7 @@
 #include "styles/style_boxes.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_layers.h"
+#include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 #include "styles/style_widgets.h"
 
@@ -556,6 +559,152 @@ private:
 
 };
 
+class HealthMetricsGrid final : public Ui::RpWidget {
+public:
+	struct Tile {
+		QString label;
+		QString value;
+		QColor accent;
+	};
+
+	HealthMetricsGrid(QWidget *parent, std::array<Tile, 4> tiles)
+	: RpWidget(parent)
+	, _tiles(std::move(tiles)) {
+		resize(width(), 108);
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		const auto padX = 16;
+		const auto gap = 8;
+		const auto tileW = std::max(80, (width() - padX * 2 - gap) / 2);
+		const auto tileH = 44;
+
+		for (auto i = 0; i < 4; ++i) {
+			const auto col = i % 2;
+			const auto row = i / 2;
+			const auto x = padX + col * (tileW + gap);
+			const auto y = 6 + row * (tileH + gap);
+			const auto r = QRect(x, y, tileW, tileH);
+			const auto &t = _tiles[i];
+
+			p.setPen(QPen(st::windowBgOver->c, 1.0));
+			p.setBrush(st::windowBg);
+			p.drawRoundedRect(r, 10, 10);
+
+			// Colored indicator dot
+			p.setPen(Qt::NoPen);
+			p.setBrush(t.accent);
+			p.drawEllipse(x + 10, y + 10, 7, 7);
+
+			p.setFont(st::dialogsDateFont);
+			p.setPen(st::windowSubTextFg);
+			p.drawText(
+				QRect(x + 22, y + 5, tileW - 28, 16),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsDateFont->elided(t.label, tileW - 28));
+
+			p.setFont(st::semiboldFont);
+			p.setPen(st::windowFg);
+			p.drawText(
+				QRect(x + 10, y + 21, tileW - 18, 18),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::semiboldFont->elided(t.value, tileW - 18));
+		}
+	}
+
+private:
+	std::array<Tile, 4> _tiles;
+
+};
+
+class AppealProgressCard final : public Ui::RpWidget {
+public:
+	AppealProgressCard(
+		QWidget *parent,
+		const Ayu::AccountHealth::AppealSnapshot &snap)
+	: RpWidget(parent)
+	, _snap(snap) {
+		resize(width(), snap.stepProgress > 0 ? 64 : 46);
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		using AS = Ayu::AccountHealth::AppealState;
+		QColor accent = st::windowBgActive->c;
+		if (_snap.state == AS::Submitted) {
+			accent = QColor(0x22, 0xC5, 0x5E);
+		} else if (_snap.state == AS::AwaitingCaptchaUser) {
+			accent = QColor(0xF5, 0x9E, 0x0B);
+		} else if (_snap.state == AS::Failed || _snap.state == AS::Cancelled) {
+			accent = QColor(0xEF, 0x44, 0x44);
+		}
+
+		const auto card = rect().adjusted(16, 4, -16, -4);
+		p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 110), 1.0));
+		p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 24));
+		p.drawRoundedRect(card, 10, 10);
+
+		p.setPen(Qt::NoPen);
+		p.setBrush(accent);
+		p.drawRoundedRect(
+			QRect(card.left() + 4, card.top() + 8, 3, card.height() - 16),
+			1.5,
+			1.5);
+
+		auto textRight = card.right() - 10;
+		if (_snap.autoWatchingCaptcha) {
+			const auto badge = u"Auto-Resume ON"_q;
+			p.setFont(st::dialogsDateFont);
+			const auto bw = st::dialogsDateFont->width(badge) + 12;
+			const auto br = QRect(textRight - bw, card.top() + 8, bw, 18);
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(0x22, 0xC5, 0x5E, 42));
+			p.drawRoundedRect(br, 6, 6);
+			p.setPen(QColor(0x22, 0xC5, 0x5E));
+			p.drawText(br, Qt::AlignCenter, badge);
+			textRight = br.left() - 6;
+		}
+
+		p.setFont(st::dialogsDateFont);
+		p.setPen(st::windowFg);
+		const auto avail = std::max(0, textRight - (card.left() + 14));
+		p.drawText(
+			QRect(card.left() + 14, card.top() + 8, avail, 22),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::dialogsDateFont->elided(_snap.statusMessage, avail));
+
+		// 5-segment progress bar when in-flight or submitted
+		if (_snap.stepProgress > 0) {
+			const auto barLeft = card.left() + 14;
+			const auto barRight = card.right() - 12;
+			const auto barGap = 5;
+			const auto segW = std::max(10, (barRight - barLeft - barGap * 4) / 5);
+			const auto barY = card.bottom() - 14;
+			for (auto i = 0; i < 5; ++i) {
+				const auto segRect = QRect(barLeft + i * (segW + barGap), barY, segW, 5);
+				p.setPen(Qt::NoPen);
+				p.setBrush(i < _snap.stepProgress
+					? accent
+					: QColor(accent.red(), accent.green(), accent.blue(), 45));
+				p.drawRoundedRect(segRect, 2.5, 2.5);
+			}
+		}
+	}
+
+private:
+	Ayu::AccountHealth::AppealSnapshot _snap;
+
+};
+
 } // namespace
 
 void ShowQuickRepliesBox(not_null<Window::SessionController*> controller) {
@@ -701,123 +850,124 @@ void ShowSingleAccountHealthBox(
 			}
 
 			const auto info = CollectAccountTelemetry(session);
+			const auto &prot = Ayu::AccountHealth::ProtectionManager::Instance();
+			const auto &appealMgr = Ayu::AccountHealth::SpamBotAppealManager::Instance();
+			const auto protMode = prot.modeFor(userId);
+			const auto protCfg = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+			const auto appealSnap = appealMgr.snapshotFor(userId);
+
 			content->add(object_ptr<SingleHealthBanner>(content, info));
 
+			// Compact 2x2 visual metric tiles
+			QString protShort = u"Protected"_q;
+			QColor protColor = QColor(0x22, 0xC5, 0x5E);
+			if (protMode == Ayu::AccountHealth::ProtectionMode::Frozen) {
+				protShort = u"Frozen"_q;
+				protColor = QColor(0xEF, 0x44, 0x44);
+			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Bypassed) {
+				protShort = u"Bypassed"_q;
+				protColor = QColor(0xF5, 0x9E, 0x0B);
+			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Disabled) {
+				protShort = u"Disabled"_q;
+				protColor = QColor(0x64, 0x74, 0x8B);
+			}
+
+			const auto dmColor = (info.bulkSentToday >= protCfg.coldDmDailyWarnThreshold)
+				? QColor(0xEF, 0x44, 0x44)
+				: (info.bulkSentToday > protCfg.coldDmDailyWarnThreshold / 2)
+				? QColor(0xF5, 0x9E, 0x0B)
+				: QColor(0x3B, 0x82, 0xF6);
+
+			content->add(object_ptr<HealthMetricsGrid>(
+				content,
+				std::array<HealthMetricsGrid::Tile, 4>{{
+					{ u"Protection"_q, protShort, protColor },
+					{ u"Cold DMs (24h)"_q, u"%1 / %2"_q.arg(info.bulkSentToday).arg(protCfg.coldDmDailyWarnThreshold), dmColor },
+					{ u"PEER_FLOOD"_q, info.peerFlood ? u"Detected"_q : u"Clean"_q, info.peerFlood ? QColor(0xEF, 0x44, 0x44) : QColor(0x22, 0xC5, 0x5E) },
+					{ u"Unread"_q, u"%1 priv · %2 all"_q.arg(Lang::FormatCountToShort(info.privateUnread).string, Lang::FormatCountToShort(info.totalUnread).string), QColor(0x8B, 0x5C, 0xF6) },
+				}}));
+
+			// Official @SpamBot Response
 			content->add(
 				object_ptr<Ui::FlatLabel>(
 					content,
-					u"Official @SpamBot Response:"_q,
-					st::boxLabel),
-				QMargins(16, 10, 16, 4));
+					Ayu::UnifiedI18n::Tr(u"@SpamBot Official Report"_q, u"تقرير @SpamBot الرسمي"_q),
+					st::defaultSubsectionTitle),
+				QMargins(16, 8, 16, 2));
 
 			const auto replyText = !info.health.rawReply.isEmpty()
 				? info.health.rawReply
 				: (info.health.status == SpamStatus::Checking
-					? u"Contacting @SpamBot and waiting for response..."_q
-					: u"No @SpamBot report yet. Click 'Check via @SpamBot' below to inspect whether this account is restricted from messaging non-contacts."_q);
+					? u"Contacting @SpamBot..."_q
+					: u"Not checked yet. Click 'Check @SpamBot' below."_q);
 			const auto replyLabel = content->add(
 				object_ptr<Ui::FlatLabel>(content, replyText, st::boxLabel),
-				QMargins(16, 4, 16, 12));
+				QMargins(16, 2, 16, 10));
 			replyLabel->setSelectable(true);
 
-			const auto &prot = Ayu::AccountHealth::ProtectionManager::Instance();
-			const auto &appealMgr = Ayu::AccountHealth::SpamBotAppealManager::Instance();
-			const auto protBadge = prot.modeBadgeText(userId);
-			const auto protCfg = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
-			const auto appealSnap = appealMgr.snapshotFor(userId);
-
-			const auto metricsText = u"Status Mode: %1   |   Protection: %2\nPrivate Unread: %3   |   Total Unread: %4\nBulk / Cold DMs Sent (Last 24h): %5 (warn: %6)\nLocal PEER_FLOOD Flag: %7"_q
-				.arg(info.modeLabel)
-				.arg(protBadge)
-				.arg(Lang::FormatCountToShort(info.privateUnread).string)
-				.arg(Lang::FormatCountToShort(info.totalUnread).string)
-				.arg(info.bulkSentToday)
-				.arg(protCfg.coldDmDailyWarnThreshold)
-				.arg(info.peerFlood ? u"Detected (Caution)"_q : u"None"_q);
-			content->add(
-				object_ptr<Ui::FlatLabel>(content, metricsText, st::boxLabel),
-				QMargins(16, 4, 16, 8));
-
-			// --- Guided @SpamBot Appeal Section (with Human-in-the-Loop Captcha Handoff) ---
-			if (!appealSnap.statusMessage.isEmpty()) {
+			// --- Guided Appeal Section ---
+			const auto canAppeal = (info.health.status == SpamStatus::LimitedTemp
+				|| info.health.status == SpamStatus::LimitedPermanent
+				|| info.peerFlood);
+			if (appealSnap.active
+				|| !appealSnap.statusMessage.isEmpty()
+				|| appealSnap.cooldownRemainingSec > 0
+				|| canAppeal) {
+				content->add(object_ptr<Ui::BoxContentDivider>(content, 6));
 				content->add(
 					object_ptr<Ui::FlatLabel>(
 						content,
-						Ayu::UnifiedI18n::Tr(
-							u"Appeal Assistant: %1"_q,
-							u"مُساعد الطعن: %1"_q).arg(appealSnap.statusMessage),
-						st::boxLabel),
-					QMargins(16, 6, 16, 6));
+						Ayu::UnifiedI18n::Tr(u"Guided Appeal"_q, u"الطعن الذكي عبر @SpamBot"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 4));
+			}
+
+			if (!appealSnap.statusMessage.isEmpty()) {
+				content->add(object_ptr<AppealProgressCard>(content, appealSnap));
 			}
 
 			if (appealSnap.state == Ayu::AccountHealth::AppealState::AwaitingCaptchaUser) {
 				if (!appealSnap.captchaUrl.isEmpty()) {
-					const auto urlLbl = content->add(
-						object_ptr<Ui::FlatLabel>(
-							content,
-							Ayu::UnifiedI18n::Tr(
-								u"Verification URL (complete in browser, then click Resume):\n%1"_q,
-								u"رابط التحقق (أكمله في المتصفح ثم اضغط استئناف):\n%1"_q).arg(appealSnap.captchaUrl),
-							st::boxLabel),
-						QMargins(16, 4, 16, 6));
-					urlLbl->setSelectable(true);
-
-					const auto openCapBtn = content->add(
-						object_ptr<Ui::SettingsButton>(
-							content,
-							rpl::single(Ayu::UnifiedI18n::Tr(
-								u"Open Verification Link (Captcha)"_q,
-								u"فتح رابط التحقق (Captcha)"_q)),
-							st::settingsButtonNoIcon));
-					openCapBtn->setClickedCallback([=] {
+					Settings::AddButtonWithIcon(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(
+							u"Open Captcha (Auto-Resumes)"_q,
+							u"فتح الكابتشا (استئناف تلقائي)"_q)),
+						st::settingsButton,
+						{ &st::menuIconLink }
+					)->setClickedCallback([=] {
 						Ayu::AccountHealth::SpamBotAppealManager::Instance().openCaptchaUrl(userId);
 					});
 
-					const auto copyCapBtn = content->add(
-						object_ptr<Ui::SettingsButton>(
-							content,
-							rpl::single(Ayu::UnifiedI18n::Tr(
-								u"Copy Verification Link"_q,
-								u"نسخ رابط التحقق"_q)),
-							st::settingsButtonNoIcon));
-					copyCapBtn->setClickedCallback([=] {
+					Settings::AddButtonWithIcon(
+						content,
+						rpl::single(Ayu::UnifiedI18n::Tr(u"Copy Captcha Link"_q, u"نسخ رابط الكابتشا"_q)),
+						st::settingsButton,
+						{ &st::menuIconCopy }
+					)->setClickedCallback([=] {
 						Ayu::AccountHealth::SpamBotAppealManager::Instance().copyCaptchaUrl(userId);
 						controller->showToast(Ayu::UnifiedI18n::Tr(
 							u"Verification link copied"_q,
 							u"تم نسخ رابط التحقق"_q));
 					});
-				} else {
-					content->add(
-						object_ptr<Ui::FlatLabel>(
-							content,
-							Ayu::UnifiedI18n::Tr(
-								u"Open @SpamBot chat below to complete the verification prompt, then click Resume Appeal."_q,
-								u"افتح محادثة @SpamBot أدناه لإكمال التحقق البشري، ثم اضغط استئناف الطعن."_q),
-							st::boxLabel),
-						QMargins(16, 4, 16, 6));
 				}
-
-				const auto resumeCapBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"I Completed Captcha — Resume Appeal"_q,
-							u"أكملت التحقق — استئناف الطعن"_q)),
-						st::settingsButtonNoIcon));
-				resumeCapBtn->setClickedCallback([=] {
-					Ayu::AccountHealth::SpamBotAppealManager::Instance().resumeAfterCaptcha(userId);
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Check & Resume Now"_q, u"تحقق واستأنف الآن"_q)),
+					st::settingsButton,
+					{ &st::menuIconForward }
+				)->setClickedCallback([=] {
+					Ayu::AccountHealth::SpamBotAppealManager::Instance().resumeAfterCaptcha(userId, false);
 				});
 			}
 
 			if (appealSnap.active) {
-				const auto cancelAppealBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"Cancel Guided Appeal"_q,
-							u"إلغاء الطعن المؤتمت"_q)),
-						st::settingsButtonNoIcon));
-				cancelAppealBtn->setClickedCallback([=] {
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Cancel Appeal"_q, u"إلغاء الطعن"_q)),
+					st::settingsButton,
+					{ &st::menuIconBlock }
+				)->setClickedCallback([=] {
 					Ayu::AccountHealth::SpamBotAppealManager::Instance().cancelAppeal(userId);
 				});
 			} else if (appealSnap.cooldownRemainingSec > 0) {
@@ -827,22 +977,17 @@ void ShowSingleAccountHealthBox(
 					object_ptr<Ui::FlatLabel>(
 						content,
 						Ayu::UnifiedI18n::Tr(
-							u"Appeal cooldown active: next attempt available in %1h %2m."_q,
-							u"قفل التكرار نشط: المحاولة التالية متاحة بعد %1 ساعة و %2 دقيقة."_q)
-							.arg(hrs).arg(mins),
+							u"Cooldown active · Next appeal in %1h %2m."_q,
+							u"قفل التكرار نشط · المحاولة التالية بعد %1س %2د."_q).arg(hrs).arg(mins),
 						st::boxLabel),
 					QMargins(16, 4, 16, 8));
-			} else if (info.health.status == SpamStatus::LimitedTemp
-				|| info.health.status == SpamStatus::LimitedPermanent
-				|| info.peerFlood) {
-				const auto submitAppealBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"Submit Guided Appeal via @SpamBot"_q,
-							u"تقديم طعن مُوجّه عبر @SpamBot"_q)),
-						st::settingsButtonNoIcon));
-				submitAppealBtn->setClickedCallback([=] {
+			} else if (canAppeal) {
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Submit Guided Appeal"_q, u"تقديم طعن تلقائي"_q)),
+					st::settingsButton,
+					{ &st::menuIconSend }
+				)->setClickedCallback([=] {
 					controller->show(Box([=](not_null<Ui::GenericBox*> abox) {
 						abox->setTitle(rpl::single(Ayu::UnifiedI18n::Tr(
 							u"Guided @SpamBot Appeal"_q,
@@ -852,20 +997,31 @@ void ShowSingleAccountHealthBox(
 							object_ptr<Ui::FlatLabel>(
 								abox,
 								Ayu::UnifiedI18n::Tr(
-									u"Edit your explanation below. The assistant adds 2–5s natural delays and pauses for your manual verification if @SpamBot requests a Captcha. Approval is solely decided by Telegram reviewers."_q,
-									u"عدّل نص الطعن أدناه. يضيف المُساعد تأخيراً طبيعياً (2–5 ثوانٍ) ويتوقف لتكمل الكابتشا بنفسك إن طلبها @SpamBot. قرار القبول يعود حصراً لمراجعي Telegram."_q),
+									u"A unique message was generated for this account. Complete any Captcha in browser and the assistant auto-resumes upon return."_q,
+									u"تم توليد رسالة طعن فريدة لهذا الحساب. عند ظهور كابتشا أكملها في المتصفح وسيستأنف المُساعد تلقائياً فور عودتك."_q),
 								st::boxLabel),
 							QMargins(16, 8, 16, 8));
+						const auto initialDraft = Ayu::AccountHealth::SpamBotAppealManager::Instance()
+							.generateVariedDraftText(userId);
 						const auto field = abox->verticalLayout()->add(
 							object_ptr<Ui::InputField>(
 								abox,
 								st::defaultInputField,
 								Ui::InputField::Mode::MultiLine,
-								rpl::single(Ayu::UnifiedI18n::Tr(
-									u"Appeal explanation..."_q,
-									u"نص الطعن..."_q)),
-								Ayu::AccountHealth::SpamBotAppealManager::Instance().defaultDraftText()),
-							QMargins(16, 0, 16, 12));
+								rpl::single(Ayu::UnifiedI18n::Tr(u"Appeal message..."_q, u"نص الطعن..."_q)),
+								initialDraft),
+							QMargins(16, 0, 16, 6));
+						Settings::AddButtonWithIcon(
+							abox->verticalLayout(),
+							rpl::single(Ayu::UnifiedI18n::Tr(
+								u"Generate Another Variation"_q,
+								u"توليد صياغة مختلفة"_q)),
+							st::settingsButton,
+							{ &st::menuIconRestore }
+						)->setClickedCallback([=] {
+							field->setText(Ayu::AccountHealth::SpamBotAppealManager::Instance()
+								.generateVariedDraftText(userId));
+						});
 						abox->addButton(
 							rpl::single(Ayu::UnifiedI18n::Tr(u"Start Appeal"_q, u"بدء الطعن"_q)),
 							[=] {
@@ -882,14 +1038,22 @@ void ShowSingleAccountHealthBox(
 				});
 			}
 
-			// --- Proactive Cold DM Guard & PEER_FLOOD Auto-Freeze Controls ---
-			const auto guardBtn = content->add(
-				object_ptr<Ui::SettingsButton>(
+			// --- Proactive Protection Section ---
+			content->add(object_ptr<Ui::BoxContentDivider>(content, 6));
+			content->add(
+				object_ptr<Ui::FlatLabel>(
 					content,
-					rpl::single(Ayu::UnifiedI18n::Tr(
-						u"Enable Cold DM Guard (Cooldown %1s)"_q,
-						u"تفعيل مراقب رسائل الغرباء (فاصل %1 ث)"_q).arg(protCfg.coldDmCooldownSec)),
-					st::settingsButtonNoIcon));
+					Ayu::UnifiedI18n::Tr(u"Proactive Protection"_q, u"الحماية الاستباقية"_q),
+					st::defaultSubsectionTitle),
+				QMargins(16, 10, 16, 2));
+
+			const auto guardBtn = Settings::AddButtonWithIcon(
+				content,
+				rpl::single(Ayu::UnifiedI18n::Tr(
+					u"Cold DM Guard (%1s)"_q,
+					u"حارس رسائل الغرباء (%1ث)"_q).arg(protCfg.coldDmCooldownSec)),
+				st::settingsButton,
+				{ &st::menuIconLock });
 			guardBtn->toggleOn(rpl::single(protCfg.coldDmGuardEnabled));
 			guardBtn->toggledChanges(
 			) | rpl::on_next([=](bool on) {
@@ -898,13 +1062,13 @@ void ShowSingleAccountHealthBox(
 				Ayu::UnifiedSettings::Store::Instance().setProtectionFor(userId, next);
 			}, guardBtn->lifetime());
 
-			const auto freezeBtn = content->add(
-				object_ptr<Ui::SettingsButton>(
-					content,
-					rpl::single(Ayu::UnifiedI18n::Tr(
-						u"Auto-Freeze on PEER_FLOOD (%1 min)"_q,
-						u"التجميد التلقائي عند PEER_FLOOD (%1 د)"_q).arg(protCfg.autoFreezeMinutes)),
-					st::settingsButtonNoIcon));
+			const auto freezeBtn = Settings::AddButtonWithIcon(
+				content,
+				rpl::single(Ayu::UnifiedI18n::Tr(
+					u"Auto-Freeze PEER_FLOOD (%1m)"_q,
+					u"تجميد تلقائي PEER_FLOOD (%1د)"_q).arg(protCfg.autoFreezeMinutes)),
+				st::settingsButton,
+				{ &st::menuIconBlock });
 			freezeBtn->toggleOn(rpl::single(protCfg.autoFreezeOnPeerFlood));
 			freezeBtn->toggledChanges(
 			) | rpl::on_next([=](bool on) {
@@ -913,58 +1077,60 @@ void ShowSingleAccountHealthBox(
 				Ayu::UnifiedSettings::Store::Instance().setProtectionFor(userId, next);
 			}, freezeBtn->lifetime());
 
-			const auto protMode = prot.modeFor(userId);
 			if (protMode == Ayu::AccountHealth::ProtectionMode::Frozen) {
-				const auto unfreezeBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"Unfreeze Cold DMs Now (Manual Override)"_q,
-							u"إلغاء التجميد الآن (استثناء يدوي)"_q)),
-						st::settingsButtonNoIcon));
-				unfreezeBtn->setClickedCallback([=] {
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Unfreeze Now"_q, u"إلغاء التجميد الآن"_q)),
+					st::settingsButton,
+					{ &st::menuIconRestore }
+				)->setClickedCallback([=] {
 					Ayu::AccountHealth::ProtectionManager::Instance().unfreeze(userId);
 				});
 			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Bypassed) {
-				const auto resumeProtBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"Resume Protection (End Bypass)"_q,
-							u"استئناف الحماية (إنهاء التجاوز)"_q)),
-						st::settingsButtonNoIcon));
-				resumeProtBtn->setClickedCallback([=] {
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Resume Protection"_q, u"استئناف الحماية"_q)),
+					st::settingsButton,
+					{ &st::menuIconLock }
+				)->setClickedCallback([=] {
 					Ayu::AccountHealth::ProtectionManager::Instance().clearBypass(userId);
 				});
 			} else if (protMode == Ayu::AccountHealth::ProtectionMode::Protected) {
-				const auto bypassBtn = content->add(
-					object_ptr<Ui::SettingsButton>(
-						content,
-						rpl::single(Ayu::UnifiedI18n::Tr(
-							u"Pause Protection for 1 Hour (Emergency Bypass)"_q,
-							u"إيقاف الحماية مؤقتاً لمدة ساعة (تجاوز استثنائي)"_q)),
-						st::settingsButtonNoIcon));
-				bypassBtn->setClickedCallback([=] {
+				Settings::AddButtonWithIcon(
+					content,
+					rpl::single(Ayu::UnifiedI18n::Tr(u"Pause Protection (1h)"_q, u"إيقاف مؤقت للحماية (1س)"_q)),
+					st::settingsButton,
+					{ &st::menuIconRestore }
+				)->setClickedCallback([=] {
 					Ayu::AccountHealth::ProtectionManager::Instance().setTimedBypass(userId, 3600);
 				});
 			}
 
-			const auto openBotBtn = content->add(
-				object_ptr<Ui::SettingsButton>(
+			// --- Quick Actions Section ---
+			content->add(object_ptr<Ui::BoxContentDivider>(content, 6));
+			content->add(
+				object_ptr<Ui::FlatLabel>(
 					content,
-					rpl::single(u"Open @SpamBot Chat in This Account"_q),
-					st::settingsButtonNoIcon));
-			openBotBtn->setClickedCallback([=] {
+					Ayu::UnifiedI18n::Tr(u"Quick Actions"_q, u"إجراءات سريعة"_q),
+					st::defaultSubsectionTitle),
+				QMargins(16, 10, 16, 2));
+
+			Settings::AddButtonWithIcon(
+				content,
+				rpl::single(Ayu::UnifiedI18n::Tr(u"Open @SpamBot Chat"_q, u"فتح محادثة @SpamBot"_q)),
+				st::settingsButton,
+				{ &st::menuIconChatBubble }
+			)->setClickedCallback([=] {
 				box->closeBox();
 				SpamBotChecker::Instance().openSpamBotChat(controller, userId);
 			});
 
-			const auto allDashBtn = content->add(
-				object_ptr<Ui::SettingsButton>(
-					content,
-					rpl::single(u"View All Accounts Health Dashboard"_q),
-					st::settingsButtonNoIcon));
-			allDashBtn->setClickedCallback([=] {
+			Settings::AddButtonWithIcon(
+				content,
+				rpl::single(Ayu::UnifiedI18n::Tr(u"All Accounts Dashboard"_q, u"لوحة جميع الحسابات"_q)),
+				st::settingsButton,
+				{ &st::menuIconGroups }
+			)->setClickedCallback([=] {
 				box->closeBox();
 				ShowAccountHealthBox(controller);
 			});

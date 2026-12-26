@@ -13,6 +13,7 @@
 #include "base/unique_qptr.h"
 #include "base/unixtime.h"
 #include "core/application.h"
+#include "data/data_changes.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
@@ -47,10 +48,13 @@
 #include "styles/style_window.h"
 
 #include <QtCore/QDateTime>
+#include <QtCore/QPointer>
 #include <QtGui/QContextMenuEvent>
 #include <QtGui/QCursor>
+#include <QtGui/QLinearGradient>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPen>
+#include <QtGui/QWheelEvent>
 #include <algorithm>
 #include <map>
 
@@ -60,8 +64,8 @@ namespace {
 constexpr auto kRowHeight = 66;
 constexpr auto kPhotoSize = 46;
 constexpr auto kRowPaddingX = 10;
-constexpr auto kSearchBarHeight = 42;
-constexpr auto kRefreshInterval = crl::time(3500);
+constexpr auto kFilterBarHeight = 36;
+constexpr auto kRefreshInterval = crl::time(4000);
 
 [[nodiscard]] QString FormatShortTime(TimeId date) {
 	if (!date) {
@@ -78,25 +82,55 @@ constexpr auto kRefreshInterval = crl::time(3500);
 	return dt.toString(u"dd.MM.yy"_q);
 }
 
-class AddButton final : public Ui::AbstractButton {
+class CircleActionButton final : public Ui::AbstractButton {
 public:
-	explicit AddButton(QWidget *parent)
-	: AbstractButton(parent) {
-		resize(34, 34);
+	enum class Kind {
+		Add,
+		Close,
+	};
+
+	CircleActionButton(QWidget *parent, Kind kind, const QString &tooltip)
+	: AbstractButton(parent)
+	, _kind(kind) {
+		resize(32, 32);
 		setCursor(style::cur_pointer);
+		setToolTip(tooltip);
 	}
 
 protected:
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
+		const auto r = rect().adjusted(2, 2, -2, -2);
 		if (isOver()) {
 			p.setPen(Qt::NoPen);
 			p.setBrush(st::windowBgOver);
-			p.drawEllipse(rect().adjusted(2, 2, -2, -2));
+			p.drawEllipse(r);
 		}
-		st::settingsIconAdd.paintInCenter(p, rect());
+		if (_kind == Kind::Add) {
+			const auto accent = st::windowBgActive->c;
+			if (!isOver()) {
+				p.setPen(Qt::NoPen);
+				p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 28));
+				p.drawEllipse(r);
+			}
+			p.setPen(QPen(accent, 1.8, Qt::SolidLine, Qt::RoundCap));
+			const auto cx = width() / 2.0;
+			const auto cy = height() / 2.0;
+			p.drawLine(QPointF(cx - 5.0, cy), QPointF(cx + 5.0, cy));
+			p.drawLine(QPointF(cx, cy - 5.0), QPointF(cx, cy + 5.0));
+		} else {
+			const auto fg = isOver() ? st::windowFg->c : st::windowSubTextFg->c;
+			p.setPen(QPen(fg, 1.7, Qt::SolidLine, Qt::RoundCap));
+			const auto cx = width() / 2.0;
+			const auto cy = height() / 2.0;
+			p.drawLine(QPointF(cx - 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 4.5));
+			p.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx - 4.5, cy + 4.5));
+		}
 	}
+
+private:
+	Kind _kind;
 
 };
 
@@ -110,8 +144,8 @@ public:
 	: RpWidget(parent)
 	, _controller(controller)
 	, _menu(this, st::dialogsMenuToggle)
-	, _add(this)
-	, _close(this, st::topBarCloseChoose) {
+	, _add(this, CircleActionButton::Kind::Add, u"Add / Manage Unified Chats"_q)
+	, _close(this, CircleActionButton::Kind::Close, u"Exit Unified Hub"_q) {
 		resize(width(), st::topBarHeight);
 
 		_menu->setClickedCallback([=] {
@@ -123,6 +157,7 @@ public:
 		_close->setClickedCallback([=] {
 			_controller->window().setUnifiedHubMode(false);
 		});
+		syncMenuVisibility();
 	}
 
 	void setSubtitle(const QString &text) {
@@ -132,26 +167,56 @@ public:
 		}
 	}
 
+	void syncMenuVisibility() {
+		const auto showMenu = (_controller->filtersWidth() <= 0);
+		if (_showMenu != showMenu) {
+			_showMenu = showMenu;
+			_menu->setVisible(_showMenu);
+			layoutControls();
+			update();
+		} else {
+			_menu->setVisible(_showMenu);
+		}
+	}
+
 protected:
 	void resizeEvent(QResizeEvent *e) override {
-		const auto h = height();
-		_menu->moveToLeft(6, (h - _menu->height()) / 2);
-		_close->moveToRight(4, (h - _close->height()) / 2);
-		_add->moveToRight(
-			4 + _close->width() + 2,
-			(h - _add->height()) / 2);
+		syncMenuVisibility();
+		layoutControls();
 	}
 
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(rect(), st::windowBg);
 
-		const auto left = 6 + _menu->width() + 6;
-		const auto right = 4 + _close->width() + 2 + _add->width() + 8;
+		auto left = 12;
+		if (_showMenu) {
+			left = 6 + _menu->width() + 6;
+		} else {
+			// Sleek branded Unified Hub badge (no duplicate hamburger icon!)
+			const auto badgeSize = 28;
+			const auto badgeY = (height() - badgeSize) / 2;
+			const auto badgeRect = QRect(left, badgeY, badgeSize, badgeSize);
+			const auto accent = st::windowBgActive->c;
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 38));
+			p.drawRoundedRect(badgeRect, 9, 9);
+			p.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 110), 1.0));
+			p.setBrush(Qt::NoBrush);
+			p.drawRoundedRect(badgeRect.adjusted(0, 0, -1, -1), 9, 9);
+
+			p.setFont(st::semiboldFont);
+			p.setPen(accent);
+			p.drawText(badgeRect, Qt::AlignCenter, u"U"_q);
+			left += badgeSize + 10;
+		}
+
+		const auto right = 8 + _close->width() + 6 + _add->width() + 8;
 		const auto avail = std::max(0, width() - left - right);
 
-		const auto titleH = 20;
-		const auto subH = 16;
+		const auto titleH = 19;
+		const auto subH = 15;
 		const auto topY = std::max(6, (height() - (titleH + subH)) / 2);
 
 		p.setFont(st::semiboldFont);
@@ -170,19 +235,46 @@ protected:
 	}
 
 private:
+	void layoutControls() {
+		const auto h = height();
+		_menu->moveToLeft(6, (h - _menu->height()) / 2);
+		_close->moveToRight(8, (h - _close->height()) / 2);
+		_add->moveToRight(
+			8 + _close->width() + 6,
+			(h - _add->height()) / 2);
+	}
+
 	const not_null<Window::SessionController*> _controller;
 	object_ptr<Ui::IconButton> _menu;
-	object_ptr<AddButton> _add;
-	object_ptr<Ui::IconButton> _close;
+	object_ptr<CircleActionButton> _add;
+	object_ptr<CircleActionButton> _close;
 	QString _subtitle;
+	bool _showMenu = false;
 
 };
 
+// Single-row horizontally scrollable filter strip (wheel + drag swipe + chevron arrows)
 class SectionWidget::AccountFilterBar final : public Ui::RpWidget {
 public:
 	explicit AccountFilterBar(QWidget *parent)
 	: RpWidget(parent) {
 		setMouseTracking(true);
+	}
+
+	void restoreSelection(ID userId, const QString &category, int scrollX) {
+		_selectedUserId = userId;
+		_selectedCategory = category;
+		_scrollX = std::max(0, scrollX);
+	}
+
+	void resetToAll() {
+		if (_selectedUserId != 0 || !_selectedCategory.isEmpty()) {
+			_selectedUserId = 0;
+			_selectedCategory.clear();
+			_scrollX = 0;
+			_selectionChanged.fire({});
+			update();
+		}
 	}
 
 	void rebuild() {
@@ -198,12 +290,14 @@ public:
 		});
 
 		if (Ayu::UnifiedSettings::Store::Instance().intelligence().onlineFilterEnabled) {
+			const auto onlineCnt = manager.onlineUsersCount();
 			_pills.push_back(Pill{
 				.userId = 0,
 				.category = u"__online__"_q,
-				.label = u"Online"_q,
+				.label = onlineCnt > 0 ? u"Online (%1)"_q.arg(onlineCnt) : u"Online"_q,
 				.accent = QColor(0x22, 0xC5, 0x5E),
 				.unread = 0,
+				.isOnlinePill = true,
 			});
 		}
 
@@ -258,6 +352,9 @@ public:
 	[[nodiscard]] QString selectedCategory() const {
 		return _selectedCategory;
 	}
+	[[nodiscard]] int scrollX() const {
+		return _scrollX;
+	}
 
 	[[nodiscard]] rpl::producer<> selectionChanged() const {
 		return _selectionChanged.events();
@@ -276,86 +373,201 @@ protected:
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(rect(), st::windowBg);
+		if (_pills.size() <= 1 || height() <= 0) {
+			return;
+		}
 
+		p.save();
+		p.setClipRect(QRect(4, 0, std::max(0, width() - 8), height() - st::lineWidth));
 		p.setFont(st::dialogsDateFont);
+
 		for (auto i = 0; i < int(_pills.size()); ++i) {
 			const auto &pill = _pills[i];
+			const auto r = pill.rect.translated(-_scrollX, 0);
+			if (r.right() < 0 || r.left() > width()) {
+				continue;
+			}
 			const auto active = (pill.userId == _selectedUserId)
 				&& (pill.category == _selectedCategory);
-			const auto hovered = (i == _hovered);
+			const auto hovered = (i == _hovered) && !_dragMoved;
 
-			QColor bg = active
+			const QColor bg = active
 				? pill.accent
 				: hovered
 				? st::windowBgOver->c
-				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 28);
+				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 26);
 
 			p.setPen(active
 				? Qt::NoPen
-				: QPen(QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 60), 1.0));
+				: QPen(QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 68), 1.0));
 			p.setBrush(bg);
-			p.drawRoundedRect(pill.rect, 11, 11);
+			p.drawRoundedRect(r, 12, 12);
 
-			auto textLeft = pill.rect.left() + 8;
-			if (!active && pill.userId != 0) {
+			auto textLeft = r.left() + 9;
+			if (!active && (pill.userId != 0 || pill.isOnlinePill)) {
 				p.setPen(Qt::NoPen);
 				p.setBrush(pill.accent);
-				p.drawEllipse(textLeft, pill.rect.center().y() - 3, 6, 6);
+				p.drawEllipse(textLeft, r.center().y() - 3, 6, 6);
 				textLeft += 10;
 			}
 
 			p.setPen(active ? Qt::white : st::windowFg->c);
-			const auto text = pill.unread > 0
-				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
-				: pill.label;
+			const auto text = pillDisplayText(pill);
 			p.drawText(
-				QRect(textLeft, pill.rect.top(), std::max(0, pill.rect.right() - textLeft - 6), pill.rect.height()),
+				QRect(textLeft, r.top(), std::max(0, r.right() - textLeft - 7), r.height()),
 				Qt::AlignVCenter | Qt::AlignLeft,
-				text);
+				st::dialogsDateFont->elided(text, std::max(0, r.right() - textLeft - 7)));
 		}
-		if (height() > 0) {
-			p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
-		}
-	}
+		p.restore();
 
-	void mouseMoveEvent(QMouseEvent *e) override {
-		auto found = -1;
-		for (auto i = 0; i < int(_pills.size()); ++i) {
-			if (_pills[i].rect.contains(e->pos())) {
-				found = i;
-				break;
+		// Subtle horizontal overflow edge fades + clickable mini chevron hints
+		const auto maxS = maxScrollX();
+		if (maxS > 0) {
+			const auto bg = st::windowBg->c;
+			const auto bgTrans = QColor(bg.red(), bg.green(), bg.blue(), 0);
+			if (_scrollX > 2) {
+				QLinearGradient lg(0, 0, 26, 0);
+				lg.setColorAt(0.0, bg);
+				lg.setColorAt(0.6, bg);
+				lg.setColorAt(1.0, bgTrans);
+				p.fillRect(QRect(0, 0, 26, height() - st::lineWidth), lg);
+
+				p.setPen(QPen(_hoverLeftArrow ? st::windowFg->c : st::windowSubTextFg->c, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = (height() - 1) / 2.0;
+				p.drawLine(QPointF(11.0, cy - 4.0), QPointF(7.0, cy));
+				p.drawLine(QPointF(7.0, cy), QPointF(11.0, cy + 4.0));
+			}
+			if (_scrollX < maxS - 2) {
+				QLinearGradient rg(width() - 26, 0, width(), 0);
+				rg.setColorAt(0.0, bgTrans);
+				rg.setColorAt(0.4, bg);
+				rg.setColorAt(1.0, bg);
+				p.fillRect(QRect(width() - 26, 0, 26, height() - st::lineWidth), rg);
+
+				p.setPen(QPen(_hoverRightArrow ? st::windowFg->c : st::windowSubTextFg->c, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = (height() - 1) / 2.0;
+				const auto rx = width() - 11.0;
+				p.drawLine(QPointF(rx, cy - 4.0), QPointF(rx + 4.0, cy));
+				p.drawLine(QPointF(rx + 4.0, cy), QPointF(rx, cy + 4.0));
 			}
 		}
-		if (_hovered != found) {
-			_hovered = found;
-			setCursor(_hovered >= 0 ? style::cur_pointer : style::cur_default);
-			update();
-		}
+
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
 	}
 
-	void leaveEventHook(QEvent *e) override {
-		if (_hovered >= 0) {
-			_hovered = -1;
-			setCursor(style::cur_default);
-			update();
+	void wheelEvent(QWheelEvent *e) override {
+		const auto maxS = maxScrollX();
+		if (maxS <= 0) {
+			e->ignore();
+			return;
 		}
+		const auto delta = (e->angleDelta().x() != 0)
+			? e->angleDelta().x()
+			: e->angleDelta().y();
+		if (delta == 0) {
+			e->ignore();
+			return;
+		}
+		setScrollX(_scrollX - (delta / 2));
+		e->accept();
 	}
 
 	void mousePressEvent(QMouseEvent *e) override {
 		if (e->button() != Qt::LeftButton) {
 			return;
 		}
+		const auto maxS = maxScrollX();
+		if (maxS > 0 && _scrollX > 2 && e->pos().x() <= 22) {
+			setScrollX(_scrollX - std::max(80, width() / 2));
+			return;
+		}
+		if (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 22) {
+			setScrollX(_scrollX + std::max(80, width() / 2));
+			return;
+		}
+		_dragActive = true;
+		_dragMoved = false;
+		_dragStartX = e->pos().x();
+		_dragStartScrollX = _scrollX;
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_dragActive) {
+			const auto dx = e->pos().x() - _dragStartX;
+			if (std::abs(dx) >= 6) {
+				_dragMoved = true;
+				setCursor(Qt::ClosedHandCursor);
+			}
+			if (_dragMoved) {
+				setScrollX(_dragStartScrollX - dx);
+				return;
+			}
+		}
+		const auto maxS = maxScrollX();
+		const auto overL = (maxS > 0 && _scrollX > 2 && e->pos().x() <= 22);
+		const auto overR = (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 22);
+		auto found = -1;
+		if (!overL && !overR) {
+			const auto pt = e->pos() + QPoint(_scrollX, 0);
+			for (auto i = 0; i < int(_pills.size()); ++i) {
+				if (_pills[i].rect.contains(pt)) {
+					found = i;
+					break;
+				}
+			}
+		}
+		if (_hovered != found || _hoverLeftArrow != overL || _hoverRightArrow != overR) {
+			_hovered = found;
+			_hoverLeftArrow = overL;
+			_hoverRightArrow = overR;
+			setCursor((found >= 0 || overL || overR) ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) {
+			return;
+		}
+		const auto wasMoved = _dragMoved;
+		_dragActive = false;
+		_dragMoved = false;
+		if (wasMoved) {
+			setCursor(style::cur_default);
+			update();
+			return;
+		}
+		const auto pt = e->pos() + QPoint(_scrollX, 0);
 		for (const auto &pill : _pills) {
-			if (pill.rect.contains(e->pos())) {
-				if (_selectedUserId != pill.userId
-					|| _selectedCategory != pill.category) {
+			if (pill.rect.contains(pt)) {
+				const auto changed = (_selectedUserId != pill.userId
+					|| _selectedCategory != pill.category);
+				if (changed) {
 					_selectedUserId = pill.userId;
 					_selectedCategory = pill.category;
+					ensureRectVisible(pill.rect);
+					if (pill.isOnlinePill) {
+						Manager::Instance().refreshOnlineStatuses(true);
+					}
 					_selectionChanged.fire({});
 					update();
+				} else if (pill.isOnlinePill) {
+					Manager::Instance().refreshOnlineStatuses(true);
 				}
 				return;
 			}
+		}
+	}
+
+	void leaveEventHook(QEvent *e) override {
+		if (_hovered >= 0 || _hoverLeftArrow || _hoverRightArrow) {
+			_hovered = -1;
+			_hoverLeftArrow = false;
+			_hoverRightArrow = false;
+			if (!_dragActive) {
+				setCursor(style::cur_default);
+			}
+			update();
 		}
 	}
 
@@ -366,32 +578,57 @@ private:
 		QString label;
 		QColor accent;
 		int unread = 0;
+		bool isOnlinePill = false;
 		QRect rect;
 	};
+
+	[[nodiscard]] static QString pillDisplayText(const Pill &pill) {
+		if (pill.unread > 0) {
+			return u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string);
+		}
+		return pill.label;
+	}
+
+	[[nodiscard]] int maxScrollX() const {
+		return std::max(0, _contentWidth - width());
+	}
+
+	void setScrollX(int next) {
+		const auto clamped = std::clamp(next, 0, maxScrollX());
+		if (_scrollX != clamped) {
+			_scrollX = clamped;
+			Manager::Instance().uiState().filterScrollX = _scrollX;
+			update();
+		}
+	}
+
+	void ensureRectVisible(const QRect &r) {
+		const auto margin = 24;
+		if (r.left() - margin < _scrollX) {
+			setScrollX(r.left() - margin);
+		} else if (r.right() + margin > _scrollX + width()) {
+			setScrollX(r.right() + margin - width());
+		}
+	}
 
 	void layoutPills() {
 		const auto padX = 10;
 		const auto gap = 6;
-		const auto pillH = 23;
-		const auto maxW = std::max(width() - padX * 2, 120);
+		const auto pillH = 24;
+		const auto y = 5;
 		auto x = padX;
-		auto y = 4;
 		for (auto &pill : _pills) {
-			const auto text = pill.unread > 0
-				? u"%1 (%2)"_q.arg(pill.label, Lang::FormatCountToShort(pill.unread).string)
-				: pill.label;
-			const auto extraDot = (pill.userId != 0) ? 10 : 0;
+			const auto text = pillDisplayText(pill);
+			const auto extraDot = (pill.userId != 0 || pill.isOnlinePill) ? 10 : 0;
 			const auto w = std::min(
 				st::dialogsDateFont->width(text) + 18 + extraDot,
-				maxW);
-			if (x > padX && x + w > width() - padX) {
-				x = padX;
-				y += pillH + gap;
-			}
+				156);
 			pill.rect = QRect(x, y, w, pillH);
 			x += w + gap;
 		}
-		_desiredHeight = (_pills.size() <= 1) ? 0 : (y + pillH + 7);
+		_contentWidth = x + padX - gap;
+		_scrollX = std::clamp(_scrollX, 0, maxScrollX());
+		_desiredHeight = (_pills.size() <= 1) ? 0 : kFilterBarHeight;
 		if (height() != _desiredHeight) {
 			resize(width(), _desiredHeight);
 		}
@@ -400,8 +637,16 @@ private:
 	std::vector<Pill> _pills;
 	ID _selectedUserId = 0;
 	QString _selectedCategory;
+	int _contentWidth = 0;
+	int _scrollX = 0;
 	int _hovered = -1;
 	int _desiredHeight = 0;
+	bool _dragActive = false;
+	bool _dragMoved = false;
+	int _dragStartX = 0;
+	int _dragStartScrollX = 0;
+	bool _hoverLeftArrow = false;
+	bool _hoverRightArrow = false;
 	rpl::event_stream<> _selectionChanged;
 
 };
@@ -410,18 +655,32 @@ class SectionWidget::ListWidget final : public Ui::RpWidget {
 public:
 	ListWidget(
 		QWidget *parent,
-		not_null<Window::SessionController*> controller)
+		not_null<Window::SessionController*> controller,
+		Fn<void()> onBeforeOpenChat,
+		Fn<void()> onResetFilter)
 	: RpWidget(parent)
 	, _controller(controller)
+	, _onBeforeOpenChat(std::move(onBeforeOpenChat))
+	, _onResetFilter(std::move(onResetFilter))
 	, _emptyAddButton(
 		this,
 		rpl::single(u"Select Chats to Add"_q),
+		st::defaultActiveButton)
+	, _emptyResetButton(
+		this,
+		rpl::single(u"Show All Chats"_q),
 		st::defaultActiveButton) {
 		setMouseTracking(true);
 		_emptyAddButton->setClickedCallback([=] {
 			ShowUnifiedHubBox(_controller);
 		});
+		_emptyResetButton->setClickedCallback([=] {
+			if (_onResetFilter) {
+				_onResetFilter();
+			}
+		});
 		_emptyAddButton->hide();
+		_emptyResetButton->hide();
 	}
 
 	void setFilter(ID userId, const QString &category, const QString &query) {
@@ -434,6 +693,7 @@ public:
 	void rebuild() {
 		auto &manager = Manager::Instance();
 		const auto &entries = manager.entries();
+		const auto nowSec = base::unixtime::now();
 
 		std::map<std::pair<ID, ID>, Ui::PeerUserpicView> oldViews;
 		for (auto &row : _rows) {
@@ -454,16 +714,14 @@ public:
 				continue;
 			}
 			const auto peer = manager.resolvePeer(entry.userId, peerId);
-			if (onlineFilter) {
-				const auto u = peer ? peer->asUser() : nullptr;
-				const auto nowSec = base::unixtime::now();
-				if (!u
-					|| u->isBot()
-					|| u->isSelf()
-					|| u->lastseen().isHidden()
-					|| !u->lastseen().isOnline(nowSec)) {
-					continue;
-				}
+			const auto u = peer ? peer->asUser() : nullptr;
+			const auto isOnline = u
+				&& !u->isBot()
+				&& !u->isSelf()
+				&& !u->lastseen().isHidden()
+				&& u->lastseen().isOnline(nowSec);
+			if (onlineFilter && !isOnline) {
+				continue;
 			}
 			const auto history = manager.resolveHistory(entry.userId, peerId);
 			const auto accountName = manager.accountDisplayName(entry.userId);
@@ -504,6 +762,7 @@ public:
 			row.crmTag = meta.crmTag;
 			row.category = meta.category;
 			row.pinned = meta.pinned;
+			row.isOnline = isOnline;
 			row.pinnedOrder = entry.pinnedOrder;
 			row.lastDate = lastDate;
 			row.preview = preview;
@@ -551,11 +810,17 @@ protected:
 		if (_rows.empty()) {
 			p.setFont(st::normalFont);
 			p.setPen(st::windowSubTextFg);
-			const auto msg = _query.isEmpty()
-				? u"No chats added to Unified Hub yet.\nRight-click any chat or click below to pick chats."_q
-				: u"No unified chats match your filter."_q;
+			const auto noEntriesAtAll = Manager::Instance().entries().empty();
+			QString msg;
+			if (noEntriesAtAll) {
+				msg = u"No chats added to Unified Hub yet.\nRight-click any chat or click below to pick chats."_q;
+			} else if (_filterCategory == u"__online__"_q) {
+				msg = u"No unified contacts are online right now.\n(Contacts who hide their last seen cannot be detected as online.)"_q;
+			} else {
+				msg = u"No unified chats match your active filter."_q;
+			}
 			p.drawText(
-				QRect(16, 42, std::max(0, width() - 32), 60),
+				QRect(18, 38, std::max(0, width() - 36), 66),
 				Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
 				msg);
 			return;
@@ -607,6 +872,18 @@ protected:
 					row.title.left(1).toUpper());
 			}
 
+			// Live green online dot on top-right of avatar
+			if (row.isOnline) {
+				const auto onSize = 11;
+				const auto onX = photoX + kPhotoSize - onSize + 2;
+				const auto onY = photoY - 1;
+				p.setPen(QPen(
+					isActive ? st::dialogsBgActive->c : st::windowBg->c,
+					2.0));
+				p.setBrush(QColor(0x22, 0xC5, 0x5E));
+				p.drawEllipse(onX, onY, onSize, onSize);
+			}
+
 			// Account color dot on bottom-right of avatar
 			const auto dotSize = 11;
 			const auto dotX = photoX + kPhotoSize - dotSize + 2;
@@ -634,7 +911,6 @@ protected:
 				rightEdge1 -= timeW + 6;
 			}
 
-			// Compact account badge neatly aligned on top-right beside timestamp
 			p.setFont(st::dialogsDateFont);
 			const auto maxPillW = std::min(92, std::max(0, contentWidth / 3));
 			if (maxPillW >= 28) {
@@ -755,6 +1031,9 @@ protected:
 		if (idx < 0 || idx >= int(_rows.size())) {
 			return;
 		}
+		if (_onBeforeOpenChat) {
+			_onBeforeOpenChat();
+		}
 		const auto &row = _rows[idx];
 		_controller->window().openUnifiedChat(row.userId, row.peerId);
 	}
@@ -775,6 +1054,9 @@ protected:
 			st::popupMenuExpandedSeparator);
 		const auto addAction = Ui::Menu::CreateAddActionCallback(_menu.get());
 		addAction(u"Open Chat"_q, [=] {
+			if (_onBeforeOpenChat) {
+				_onBeforeOpenChat();
+			}
 			_controller->window().openUnifiedChat(userId, peerId);
 		}, &st::menuIconProfile);
 
@@ -837,6 +1119,7 @@ private:
 		QString crmTag;
 		QString category;
 		bool pinned = false;
+		bool isOnline = false;
 		int pinnedOrder = 0;
 		TimeId lastDate = 0;
 		QString preview;
@@ -854,12 +1137,17 @@ private:
 	}
 
 	void updateLayoutHeight() {
-		const auto showEmptyBtn = _rows.empty() && _query.isEmpty();
-		_emptyAddButton->setVisible(showEmptyBtn);
+		const auto noEntriesAtAll = Manager::Instance().entries().empty();
+		const auto showAdd = _rows.empty() && noEntriesAtAll;
+		const auto showReset = _rows.empty() && !noEntriesAtAll;
+		_emptyAddButton->setVisible(showAdd);
+		_emptyResetButton->setVisible(showReset);
 		const auto targetH = _rows.empty()
-			? 190
+			? 196
 			: int(_rows.size()) * kRowHeight + 8;
-		resize(width(), targetH);
+		if (height() != targetH) {
+			resize(width(), targetH);
+		}
 		updateEmptyButtonPosition();
 	}
 
@@ -869,10 +1157,18 @@ private:
 				(width() - _emptyAddButton->width()) / 2,
 				118);
 		}
+		if (_emptyResetButton->isVisible()) {
+			_emptyResetButton->moveToLeft(
+				(width() - _emptyResetButton->width()) / 2,
+				118);
+		}
 	}
 
 	const not_null<Window::SessionController*> _controller;
+	Fn<void()> _onBeforeOpenChat;
+	Fn<void()> _onResetFilter;
 	object_ptr<Ui::RoundButton> _emptyAddButton;
+	object_ptr<Ui::RoundButton> _emptyResetButton;
 	base::unique_qptr<Ui::PopupMenu> _menu;
 	std::vector<Row> _rows;
 	ID _filterUserId = 0;
@@ -901,21 +1197,48 @@ SectionWidget::SectionWidget(
 	this,
 	st::dialogsFilter,
 	rpl::single(u"Search unified chats..."_q))
+, _searchClear(this, st::dialogsCancelSearch)
 , _accountFilter(this)
 , _scroll(this)
 , _list(_scroll->setOwnedWidget(
-	object_ptr<ListWidget>(_scroll.data(), controller)))
+	object_ptr<ListWidget>(
+		_scroll.data(),
+		controller,
+		[=] { saveUiState(); },
+		[=] {
+			_search->setText(QString());
+			_accountFilter->resetToAll();
+		})))
 , _refreshTimer([=] {
 	if (isVisible()) {
 		refreshAll();
 	}
 }) {
+	// Restore UI state seamlessly across account switches (prevents scroll-to-top jump!)
+	const auto saved = Manager::Instance().uiState();
+	_restoringState = true;
+	_accountFilter->restoreSelection(
+		saved.filterUserId,
+		saved.filterCategory,
+		saved.filterScrollX);
+	if (!saved.searchQuery.isEmpty()) {
+		_search->setText(saved.searchQuery);
+	}
+	_searchClear->toggle(!_search->getLastText().isEmpty(), anim::type::instant);
+	_searchClear->setClickedCallback([=] {
+		_search->setText(QString());
+		_search->setFocusFast();
+	});
+
 	_search->changes(
 	) | rpl::on_next([=] {
+		const auto txt = _search->getLastText();
+		_searchClear->toggle(!txt.isEmpty(), anim::type::normal);
 		_list->setFilter(
 			_accountFilter->selectedUserId(),
 			_accountFilter->selectedCategory(),
-			_search->getLastText());
+			txt);
+		saveUiState();
 	}, lifetime());
 
 	_accountFilter->selectionChanged(
@@ -925,6 +1248,14 @@ SectionWidget::SectionWidget(
 			_accountFilter->selectedCategory(),
 			_search->getLastText());
 		updateControlsGeometry();
+		saveUiState();
+	}, lifetime());
+
+	_scroll->scrolls(
+	) | rpl::on_next([=] {
+		if (!_restoringState) {
+			Manager::Instance().uiState().scrollTop = _scroll->scrollTop();
+		}
 	}, lifetime());
 
 	Ayu::UnifiedSettings::Store::Instance().changes(
@@ -936,7 +1267,6 @@ SectionWidget::SectionWidget(
 	Manager::Instance().changes(
 	) | rpl::on_next([=] {
 		refreshAll();
-		updateControlsGeometry();
 	}, lifetime());
 
 	controller->activeChatChanges(
@@ -944,11 +1274,48 @@ SectionWidget::SectionWidget(
 		_list->update();
 	}, lifetime());
 
+	// Live online status updates for active session
+	controller->session().changes().peerUpdates(
+		Data::PeerUpdate::Flag::OnlineStatus
+	) | rpl::on_next([=] {
+		if (isVisible()) {
+			refreshAll();
+		}
+	}, lifetime());
+
 	refreshAll();
+	// Fetch fresh server online statuses for unified contacts across all accounts (30s TTL)
+	Manager::Instance().refreshOnlineStatuses(false);
 	_refreshTimer.callEach(kRefreshInterval);
+
+	// Restore scroll position after initial layout settles
+	const auto targetScroll = saved.scrollTop;
+	const auto weak = QPointer<SectionWidget>(this);
+	crl::on_main([=] {
+		if (!weak) {
+			return;
+		}
+		if (targetScroll > 0) {
+			weak->_scroll->scrollToY(targetScroll);
+		}
+		weak->_restoringState = false;
+	});
 }
 
-SectionWidget::~SectionWidget() = default;
+SectionWidget::~SectionWidget() {
+	saveUiState();
+}
+
+void SectionWidget::saveUiState() const {
+	auto &st = Manager::Instance().uiState();
+	if (!_restoringState) {
+		st.scrollTop = _scroll->scrollTop();
+	}
+	st.filterUserId = _accountFilter->selectedUserId();
+	st.filterCategory = _accountFilter->selectedCategory();
+	st.filterScrollX = _accountFilter->scrollX();
+	st.searchQuery = _search->getLastText();
+}
 
 bool SectionWidget::showInternal(
 		not_null<Window::SectionMemento*> memento,
@@ -967,8 +1334,10 @@ QPixmap SectionWidget::grabForShowAnimation(
 }
 
 void SectionWidget::checkActivation() {
+	_topBar->syncMenuVisibility();
 	refreshAll();
 	updateControlsGeometry();
+	Manager::Instance().refreshOnlineStatuses(false);
 }
 
 bool SectionWidget::floatPlayerHandleWheelEvent(QEvent *e) {
@@ -985,15 +1354,7 @@ void SectionWidget::resizeEvent(QResizeEvent *e) {
 
 void SectionWidget::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
-	auto hq = PainterHighQualityEnabler(p);
 	p.fillRect(rect(), st::windowBg);
-
-	// Compact rounded search pill backdrop right under TopBar (zero dead vertical gap)
-	const auto pillTop = st::topBarHeight + 4;
-	const auto pillRect = QRect(10, pillTop, std::max(0, width() - 20), 34);
-	p.setPen(Qt::NoPen);
-	p.setBrush(st::windowBgOver);
-	p.drawRoundedRect(pillRect, 17, 17);
 }
 
 void SectionWidget::doSetInnerFocus() {
@@ -1001,18 +1362,22 @@ void SectionWidget::doSetInnerFocus() {
 }
 
 void SectionWidget::updateControlsGeometry() {
+	const auto savedScroll = _restoringState
+		? Manager::Instance().uiState().scrollTop
+		: _scroll->scrollTop();
+
 	const auto w = width();
 	_topBar->setGeometryToLeft(0, 0, w, st::topBarHeight);
 
-	auto top = st::topBarHeight;
-	const auto pillTop = top + 4;
-	const auto pillH = 34;
-	_search->setGeometryToLeft(
-		22,
-		pillTop + std::max(0, (pillH - _search->height()) / 2),
-		std::max(0, w - 44),
-		_search->height());
-	top += kSearchBarHeight;
+	auto top = st::topBarHeight + 2;
+	const auto searchX = 10;
+	const auto searchW = std::max(0, w - 20);
+	_search->setGeometryToLeft(searchX, top, searchW, _search->height());
+	_searchClear->moveToRight(
+		14,
+		top + (_search->height() - _searchClear->height()) / 2);
+	_searchClear->raise();
+	top += _search->height() + 4;
 
 	_accountFilter->resizeToWidth(w);
 	const auto filterH = _accountFilter->desiredHeight();
@@ -1022,17 +1387,32 @@ void SectionWidget::updateControlsGeometry() {
 	const auto scrollH = std::max(0, height() - top);
 	_scroll->setGeometryToLeft(0, top, w, scrollH);
 	_list->resizeToWidth(w);
+
+	if (savedScroll > 0 && _scroll->scrollTop() != savedScroll) {
+		_scroll->scrollToY(savedScroll);
+	}
 }
 
 void SectionWidget::refreshAll() {
+	const auto savedScroll = _restoringState
+		? Manager::Instance().uiState().scrollTop
+		: _scroll->scrollTop();
+
 	auto &manager = Manager::Instance();
 	const auto count = int(manager.entries().size());
 	const auto unread = manager.totalUnreadCount();
-	_topBar->setSubtitle(unread > 0
-		? u"%1 chats · %2 unread"_q.arg(
-			QString::number(count),
-			Lang::FormatCountToShort(unread).string)
-		: u"%1 selected chats"_q.arg(count));
+	const auto online = manager.onlineUsersCount();
+
+	QStringList parts;
+	parts.append(u"%1 chats"_q.arg(count));
+	if (online > 0) {
+		parts.append(u"%1 online"_q.arg(online));
+	}
+	if (unread > 0) {
+		parts.append(u"%1 unread"_q.arg(Lang::FormatCountToShort(unread).string));
+	}
+	_topBar->setSubtitle(parts.join(u" · "_q));
+
 	const auto oldFilterH = _accountFilter->desiredHeight();
 	_accountFilter->rebuild();
 	if (_accountFilter->desiredHeight() != oldFilterH) {
@@ -1042,6 +1422,10 @@ void SectionWidget::refreshAll() {
 		_accountFilter->selectedUserId(),
 		_accountFilter->selectedCategory(),
 		_search->getLastText());
+
+	if (savedScroll > 0 && _scroll->scrollTop() != savedScroll) {
+		_scroll->scrollToY(savedScroll);
+	}
 }
 
 } // namespace Ayu::UnifiedHub

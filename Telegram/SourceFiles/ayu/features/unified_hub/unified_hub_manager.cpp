@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 
+#include "apiwrap.h"
 #include "ayu/data/ayu_database.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <unordered_map>
 
 namespace Ayu::UnifiedHub {
 namespace {
@@ -339,6 +341,91 @@ int Manager::accountUnreadCount(ID userId) const {
 		}
 	}
 	return total;
+}
+
+bool Manager::isUserOnline(ID userId, PeerId peerId) const {
+	const auto peer = resolvePeer(userId, peerId);
+	const auto user = peer ? peer->asUser() : nullptr;
+	if (!user || user->isBot() || user->isSelf()) {
+		return false;
+	}
+	const auto ls = user->lastseen();
+	return !ls.isHidden() && ls.isOnline(base::unixtime::now());
+}
+
+int Manager::onlineUsersCount() const {
+	auto count = 0;
+	const auto nowSec = base::unixtime::now();
+	for (const auto &entry : _entries) {
+		const auto peer = resolvePeer(entry.userId, PeerIdFromRaw(entry.peerId));
+		const auto user = peer ? peer->asUser() : nullptr;
+		if (!user || user->isBot() || user->isSelf()) {
+			continue;
+		}
+		const auto ls = user->lastseen();
+		if (!ls.isHidden() && ls.isOnline(nowSec)) {
+			++count;
+		}
+	}
+	return count;
+}
+
+void Manager::refreshOnlineStatuses(bool force) {
+	if (!Core::IsAppLaunched() || !Core::App().domain().started() || _entries.empty()) {
+		return;
+	}
+	const auto nowMs = crl::now();
+	if (nowMs < _onlineFloodUntilMs) {
+		return;
+	}
+	const auto minGap = force ? crl::time(5000) : crl::time(30000);
+	if (_lastOnlineRefreshMs > 0 && (nowMs - _lastOnlineRefreshMs) < minGap) {
+		return;
+	}
+	_lastOnlineRefreshMs = nowMs;
+
+	std::unordered_map<ID, QVector<MTPInputUser>> batches;
+	for (const auto &entry : _entries) {
+		const auto peerId = PeerIdFromRaw(entry.peerId);
+		if (!peerIsUser(peerId)) {
+			continue;
+		}
+		const auto peer = resolvePeer(entry.userId, peerId);
+		const auto user = peer ? peer->asUser() : nullptr;
+		if (!user || user->isBot() || user->isSelf() || user->isInaccessible()) {
+			continue;
+		}
+		auto &vec = batches[entry.userId];
+		if (vec.size() < 100) {
+			vec.push_back(user->inputUser());
+		}
+	}
+
+	for (auto &[uid, inputUsers] : batches) {
+		if (inputUsers.isEmpty()) {
+			continue;
+		}
+		const auto session = resolveSession(uid);
+		if (!session) {
+			continue;
+		}
+		const auto weakSession = base::make_weak(session);
+		session->api().request(MTPusers_GetUsers(
+			MTP_vector<MTPInputUser>(inputUsers)
+		)).done([=](const MTPVector<MTPUser> &users) {
+			if (const auto s = weakSession.get()) {
+				s->data().processUsers(users);
+				_changes.fire({});
+			}
+		}).fail([=](const MTP::Error &err) {
+			if (err.type().startsWith(u"FLOOD_WAIT_"_q)) {
+				const auto idx = err.type().lastIndexOf('_');
+				auto ok = false;
+				const auto sec = (idx >= 0) ? err.type().mid(idx + 1).toInt(&ok) : 30;
+				_onlineFloodUntilMs = crl::now() + crl::time((ok && sec > 0 ? sec : 30) * 1000);
+			}
+		}).handleFloodErrors().send();
+	}
 }
 
 void Manager::refreshUnreadCount() {

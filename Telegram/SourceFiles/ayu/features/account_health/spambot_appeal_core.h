@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <functional>
@@ -51,10 +52,65 @@ struct AppealStepAction {
 	AppealActionKind kind = AppealActionKind::None;
 	AppealState newState = AppealState::Idle;
 	std::string textToSend;
-	int64_t delayMs = 0; // Jitter 2000..5000ms between bot steps
+	int64_t delayMs = 0; // Randomized human-like jitter
 	std::string captchaUrl;
 	std::string statusReason;
 };
+
+// Generates a natural, polite, non-repetitive appeal message varied per account & attempt.
+[[nodiscard]] inline std::string GenerateVariedAppealText(
+		uint64_t accountId,
+		uint64_t variationSeed) {
+	static constexpr std::array<const char*, 10> kOpenings = {
+		"Hello Telegram Support Team,",
+		"Hi there, Telegram moderators,",
+		"Hello,",
+		"Dear Telegram Review Team,",
+		"Greetings,",
+		"Hello, I hope you are doing well.",
+		"Hi Telegram team,",
+		"Dear moderators,",
+		"Hello, thank you for your time.",
+		"Hi, I am reaching out regarding my account status.",
+	};
+	static constexpr std::array<const char*, 10> kBodies = {
+		"I noticed my account has been restricted and I believe this happened by mistake. I only use Telegram for regular personal communication with friends, family, and colleagues, and I never send spam or unsolicited promotions.",
+		"My account was unexpectedly limited from messaging people outside my contacts. I do not send bulk spam or automated advertisements — I use this account strictly for legitimate everyday conversations.",
+		"It looks like the automated anti-spam system flagged my phone number or account in error. I respect Telegram's rules and only message people I genuinely intend to communicate with.",
+		"I believe the restriction placed on my account is a false positive. I have not engaged in spam, scams, or abusive behavior, and I rely on Telegram for normal daily chats and group discussions.",
+		"Recently my account received messaging limits even though I follow Telegram's Terms of Service. I only use my account for honest personal and work conversations and do not send unwanted spam.",
+		"My account appears to have been mistakenly limited by the anti-spam filter. I have never used bots for spamming or sent mass unwanted messages; I simply communicate with contacts and communities.",
+		"I am writing to kindly contest the limitation on my account. This restriction seems unintentional because my activity consists only of normal one-to-one messages and regular group chats.",
+		"Somehow my account got flagged by the anti-spam system, which I believe is an error. I value Telegram and always make sure my messages are respectful, relevant, and non-spammy.",
+		"My account was restricted recently, likely due to an automated mistake. I do not violate community guidelines and only use Telegram to stay in touch with acquaintances, classmates, and work contacts.",
+		"I think my account was limited unfairly by an automatic trigger. I never distribute spam or malicious content, and I use this account exclusively for genuine communication.",
+	};
+	static constexpr std::array<const char*, 8> kClosings = {
+		"Could you please review my account and lift the restriction if everything looks fine? Thank you very much.",
+		"Please take a look at my account activity and consider removing these limits. I really appreciate your help.",
+		"I would be very grateful if you could manually review my case and restore normal messaging. Thanks in advance.",
+		"Kindly check my account when possible and remove the restriction if it was applied in error. Thank you!",
+		"I appreciate the work you do to keep Telegram safe and hope you can review and restore my account soon.",
+		"Thank you for reviewing my request — I hope normal messaging access can be restored after your check.",
+		"Please review my account at your convenience and let me know if anything else is needed. Best regards.",
+		"Thanks a lot for your help and understanding. I look forward to having my account reviewed.",
+	};
+
+	// SplitMix64 mixing so distinct accounts & seeds produce well-distributed distinct combinations
+	auto mix = [](uint64_t x) -> uint64_t {
+		x += 0x9e3779b97f4a7c15ULL;
+		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+		return x ^ (x >> 31);
+	};
+	const auto h1 = mix(accountId ^ (variationSeed * 0x517cc1b727220a95ULL));
+	const auto h2 = mix(h1 ^ (variationSeed + 0x2545f4914f6cdd1dULL));
+	const auto h3 = mix(h2 ^ accountId);
+
+	return std::string(kOpenings[h1 % kOpenings.size()])
+		+ " " + kBodies[h2 % kBodies.size()]
+		+ " " + kClosings[h3 % kClosings.size()];
+}
 
 namespace detail {
 
@@ -130,6 +186,24 @@ namespace detail {
 	return urls;
 }
 
+[[nodiscard]] inline bool IsCaptchaPromptText(const std::string &text) {
+	return ContainsAny(text, {
+		"complete the captcha",
+		"solve the captcha",
+		"pass the captcha",
+		"verify you are human",
+		"confirm you are human",
+		"confirm that you are not a robot",
+		"not a robot",
+		"captcha",
+		"пройдите капчу",
+		"подтвердите, что вы не робот",
+		"أكمل التحقق",
+		"كابتشا",
+		"لست روبوت",
+	});
+}
+
 } // namespace detail
 
 // Detects verification/captcha links across inline buttons, text entities, and raw text.
@@ -195,12 +269,13 @@ namespace detail {
 }
 
 // Pure, testable Finite State Machine for Guided @SpamBot Appeals with
-// Human-in-the-Loop Captcha Handoff, 2-5s randomized Jitter, and 24h Cooldown Lock.
+// Human-in-the-Loop Captcha Handoff + Automatic Post-Captcha Detection,
+// 2.0-3.2s randomized Jitter, and 24h Cooldown Lock.
 class SpamBotAppealCore final {
 public:
 	struct Config {
 		int64_t minJitterMs = 2000;
-		int64_t maxJitterMs = 5000;
+		int64_t maxJitterMs = 3200;
 		int64_t stepTimeoutMs = 30000;
 		int64_t cooldownLockMs = 24LL * 60 * 60 * 1000; // 1 appeal per 24h per account
 	};
@@ -294,6 +369,7 @@ public:
 		acc.lastReason.clear();
 		acc.stepStartedMs = nowMs;
 		acc.sentAppealText = false;
+		acc.captchaDoneButtonSent = false;
 		acc.stepCount = 0;
 
 		return AppealStepAction{
@@ -314,15 +390,48 @@ public:
 			return {};
 		}
 		auto &acc = it->second;
-		// CRITICAL: While paused for human Captcha completion, NEVER break out or
-		// auto-send on arbitrary incoming messages — wait for explicit user Resume!
+
+		// While paused for Human-in-the-Loop Captcha:
+		// If @SpamBot sends a fresh message that STILL asks for captcha / carries a captcha URL,
+		// remain safely paused in AwaitingCaptchaUser.
+		// If @SpamBot itself advances past captcha (e.g. asks for explanation text, shows Done/Approve/Confirm,
+		// or confirms submission), AUTOMATICALLY resume and finish the appeal!
 		if (acc.state == AppealState::AwaitingCaptchaUser) {
 			acc.lastBotMessage = msg;
 			if (const auto cap = ExtractVerificationUrl(msg)) {
 				acc.captchaUrl = *cap;
+				acc.captchaDoneButtonSent = false;
+				return {};
 			}
-			return {};
+			if (detail::IsCaptchaPromptText(msg.text)) {
+				acc.captchaDoneButtonSent = false;
+				return {};
+			}
+			// Auto-resume ONLY when @SpamBot clearly progressed past Captcha
+			// (asks for appeal explanation, confirms submission, or offers Done/Approve/Confirm).
+			const auto progressed = detail::ContainsAny(msg.text, {
+					"tell me more", "tell us", "details", "please write", "write us",
+					"explain", "describe", "what happened", "why do you think",
+					"successfully submitted", "has been submitted", "volunteers will check",
+					"review your appeal", "thank you! your complaint", "verification passed",
+					"расскажите", "подробнее", "напишите", "объясните",
+					"успешно отправлена", "жалоба отправлена",
+					"اشرح", "اكتب", "التفاصيل", "تم إرسال", "تم استلام طلبك",
+				})
+				|| MatchReplyButton(msg.replyButtons, {
+					"done", "approve", "confirm", "continue", "verified",
+					"submit a complaint", "this is a mistake",
+					"готово", "подтвердить", "продолжить",
+					"تم", "موافق", "متابعة", "تأكيد",
+				}, /*exactOrLeadingWord=*/true).has_value();
+			if (!progressed) {
+				return {};
+			}
+			acc.captchaUrl.clear();
+			acc.captchaDoneButtonSent = false;
+			acc.state = AppealState::WaitingReply;
 		}
+
 		acc.lastBotMessage = msg;
 		acc.stepStartedMs = nowMs;
 
@@ -330,6 +439,7 @@ public:
 		if (const auto captcha = ExtractVerificationUrl(msg)) {
 			acc.state = AppealState::AwaitingCaptchaUser;
 			acc.captchaUrl = *captcha;
+			acc.captchaDoneButtonSent = false;
 			acc.lastReason = "captcha_required";
 			return AppealStepAction{
 				.kind = AppealActionKind::WaitForCaptchaUser,
@@ -338,18 +448,10 @@ public:
 				.statusReason = "captcha_required",
 			};
 		}
-		if (detail::ContainsAny(msg.text, {
-				"complete the captcha",
-				"solve the captcha",
-				"verify you are human",
-				"confirm you are human",
-				"пройдите капчу",
-				"подтвердите, что вы не робот",
-				"أكمل التحقق",
-				"كابتشا",
-			})) {
+		if (detail::IsCaptchaPromptText(msg.text)) {
 			acc.state = AppealState::AwaitingCaptchaUser;
 			acc.captchaUrl.clear();
+			acc.captchaDoneButtonSent = false;
 			acc.lastReason = "captcha_required";
 			return AppealStepAction{
 				.kind = AppealActionKind::WaitForCaptchaUser,
@@ -365,6 +467,8 @@ public:
 				"volunteers will check",
 				"review your appeal",
 				"thank you! your complaint",
+				"complaint was successfully",
+				"we will review",
 				"успешно отправлена",
 				"жалоба отправлена",
 				"рассмотрим вашу",
@@ -414,20 +518,27 @@ public:
 		}
 
 		// Guard against runaway loops.
-		if (++acc.stepCount > 10) {
+		if (++acc.stepCount > 12) {
 			acc.state = AppealState::Failed;
 			acc.lastReason = "too_many_steps";
 			return failAction(AppealState::Failed, "too_many_steps");
 		}
 
-		// 5. Dynamic reply button matching (EN / RU / AR).
+		// 5. Dynamic reply button matching (EN / RU / AR — covers both 'This is a mistake' AND 'Submit a complaint'!).
 		if (const auto btn = MatchReplyButton(msg.replyButtons, {
+				"submit a complaint",
 				"this is a mistake",
+				"complaint",
 				"mistake",
+				"appeal",
 				"это ошибка",
 				"ошибка",
+				"подать жалобу",
+				"подать апелляцию",
 				"هذا خطأ",
 				"خطأ",
+				"تقديم شكوى",
+				"شكوى",
 			})) {
 			acc.state = AppealState::SelectingMistake;
 			return makeJitteredSend(AppealState::SelectingMistake, *btn, "selecting_mistake");
@@ -436,6 +547,7 @@ public:
 		if (const auto btn = MatchReplyButton(msg.replyButtons, {
 				"no! never did that",
 				"never did that",
+				"no, i didn't",
 				"нет, ничего подобного",
 				"ничего подобного",
 				"لا، لم أفعل ذلك",
@@ -446,9 +558,21 @@ public:
 		}
 
 		if (const auto btn = MatchReplyButton(msg.replyButtons, {
+				"approve",
+				"done",
+				"continue",
+				"confirm",
+				"verified",
 				"yes",
 				"да",
+				"готово",
+				"продолжить",
+				"подтвердить",
 				"نعم",
+				"موافق",
+				"تم",
+				"متابعة",
+				"تأكيد",
 			}, /*exactOrLeadingWord=*/true)) {
 			acc.state = AppealState::Confirming;
 			return makeJitteredSend(AppealState::Confirming, *btn, "confirming_appeal");
@@ -457,10 +581,16 @@ public:
 		// 6. Check if bot is asking for the user's written explanation / appeal text.
 		const auto asksForText = detail::ContainsAny(msg.text, {
 			"tell me more",
+			"tell us",
 			"details",
 			"please write",
+			"write us",
 			"explain",
+			"describe",
+			"what happened",
 			"why do you think",
+			"why you believe",
+			"share more",
 			"расскажите",
 			"подробнее",
 			"напишите",
@@ -469,6 +599,7 @@ public:
 			"اكتب",
 			"التفاصيل",
 			"لماذا تعتقد",
+			"أخبرنا",
 		});
 		if (asksForText && !acc.sentAppealText) {
 			acc.state = AppealState::AwaitingAppealText;
@@ -498,35 +629,75 @@ public:
 		return failAction(AppealState::Failed, "unexpected_bot_reply");
 	}
 
-	// Called when user clicks "I Completed Captcha — Resume".
-	// Re-evaluates latest bot message; only sends a button if @SpamBot actually provides one,
-	// never blindly sends hardcoded English text.
+	// Called automatically when user returns from browser after clicking Captcha link,
+	// OR manually when user clicks Resume. Never cracks captcha — only checks if @SpamBot
+	// already moved on OR clicks @SpamBot's own post-captcha "Done/Approve" check button once.
 	[[nodiscard]] AppealStepAction resumeAfterCaptcha(
 			uint64_t accountId,
 			const std::optional<AppealBotMessage> &latestMsg,
-			int64_t nowMs) {
+			int64_t nowMs,
+			bool softAutoCheck = false) {
 		auto it = _accounts.find(accountId);
 		if (it == _accounts.end() || it->second.state != AppealState::AwaitingCaptchaUser) {
 			return {};
 		}
 		auto &acc = it->second;
-		acc.captchaUrl.clear();
 		acc.stepStartedMs = nowMs;
-		acc.state = AppealState::WaitingReply;
 
-		if (latestMsg.has_value()) {
-			if (!ExtractVerificationUrl(*latestMsg).has_value()) {
-				if (const auto doneBtn = MatchReplyButton(latestMsg->replyButtons, {
-						"done", "continue", "готово", "продолжить", "تم", "متابعة"
+		const auto targetMsg = latestMsg.has_value()
+			? latestMsg
+			: (acc.lastBotMessage.text.empty() ? std::nullopt : std::optional<AppealBotMessage>(acc.lastBotMessage));
+
+		if (targetMsg.has_value()) {
+			const auto hasCapUrl = ExtractVerificationUrl(*targetMsg).has_value();
+			const auto hasCapText = detail::IsCaptchaPromptText(targetMsg->text);
+
+			// Case A: @SpamBot already moved to a non-captcha message (e.g. asks for appeal text or confirmation)!
+			if (!hasCapUrl && !hasCapText) {
+				acc.captchaUrl.clear();
+				acc.captchaDoneButtonSent = false;
+				acc.state = AppealState::WaitingReply;
+				return onBotMessage(accountId, *targetMsg, nowMs);
+			}
+
+			// Case B: @SpamBot's captcha message includes a server-provided "Done / Approve / Continue"
+			// reply button that tells @SpamBot to verify whether the human completed the captcha.
+			if (!acc.captchaDoneButtonSent) {
+				if (const auto doneBtn = MatchReplyButton(targetMsg->replyButtons, {
+						"done",
+						"approve",
+						"confirm",
+						"continue",
+						"verified",
+						"check",
+						"готово",
+						"подтвердить",
+						"продолжить",
+						"تم",
+						"موافق",
+						"متابعة",
+						"تأكيد",
 					}, /*exactOrLeadingWord=*/true)) {
-					return makeJitteredSend(AppealState::WaitingReply, *doneBtn, "resuming_after_captcha");
+					acc.captchaDoneButtonSent = true;
+					acc.state = AppealState::WaitingReply;
+					return makeJitteredSend(AppealState::WaitingReply, *doneBtn, "verifying_captcha_completion");
 				}
-				return onBotMessage(accountId, *latestMsg, nowMs);
 			}
 		}
-		acc.state = AppealState::Failed;
+
+		if (softAutoCheck) {
+			// User returned early or @SpamBot hasn't pushed yet — stay safely paused in AwaitingCaptchaUser.
+			return {};
+		}
+
+		// Manual Resume clicked while @SpamBot still shows captcha with no button: keep paused & notify!
 		acc.lastReason = "captcha_not_confirmed_yet";
-		return failAction(AppealState::Failed, "captcha_not_confirmed_yet");
+		return AppealStepAction{
+			.kind = AppealActionKind::WaitForCaptchaUser,
+			.newState = AppealState::AwaitingCaptchaUser,
+			.captchaUrl = acc.captchaUrl,
+			.statusReason = "captcha_not_confirmed_yet",
+		};
 	}
 
 	[[nodiscard]] AppealStepAction checkTimeout(uint64_t accountId, int64_t nowMs) {
@@ -555,6 +726,7 @@ public:
 		auto &acc = it->second;
 		acc.state = AppealState::Cancelled;
 		acc.captchaUrl.clear();
+		acc.captchaDoneButtonSent = false;
 		acc.lastReason = "cancelled_by_user";
 		return AppealStepAction{
 			.kind = AppealActionKind::Cancel,
@@ -577,6 +749,7 @@ private:
 		int64_t stepStartedMs = 0;
 		int64_t cooldownUntilMs = 0;
 		bool sentAppealText = false;
+		bool captchaDoneButtonSent = false;
 		int stepCount = 0;
 	};
 

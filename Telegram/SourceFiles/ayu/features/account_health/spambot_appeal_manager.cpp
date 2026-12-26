@@ -60,6 +60,20 @@ using Ayu::UnifiedI18n::Tr;
 	return dist(rng);
 }
 
+[[nodiscard]] int ProgressForState(AppealState state) {
+	switch (state) {
+	case AppealState::Starting:
+	case AppealState::WaitingReply: return 1;
+	case AppealState::SelectingMistake: return 2;
+	case AppealState::Confirming: return 3;
+	case AppealState::Denying:
+	case AppealState::AwaitingCaptchaUser: return 4;
+	case AppealState::AwaitingAppealText:
+	case AppealState::Submitted: return 5;
+	default: return 0;
+	}
+}
+
 [[nodiscard]] AppealBotMessage ExtractBotMessageFromItem(not_null<HistoryItem*> item) {
 	AppealBotMessage out;
 	const auto orig = item->originalText();
@@ -139,60 +153,60 @@ using Ayu::UnifiedI18n::Tr;
 [[nodiscard]] QString LocalizedStatusFor(AppealState state, const std::string &reason) {
 	if (reason == "cooldown_active") {
 		return Tr(
-			u"Appeal cooldown active (max 1 appeal per 24 hours)."_q,
-			u"قفل التكرار نشط (محاولة طعن واحدة كل 24 ساعة كحد أقصى)."_q);
+			u"Appeal cooldown active (1 appeal per 24h per account)."_q,
+			u"قفل التكرار نشط (محاولة طعن واحدة كل 24 ساعة لكل حساب)."_q);
 	}
 	if (reason == "account_already_clean") {
 		return Tr(
-			u"@SpamBot reports this account currently has no restrictions."_q,
+			u"@SpamBot reports this account has no restrictions."_q,
 			u"أفاد @SpamBot أن هذا الحساب غير مقيّد حالياً."_q);
 	}
 	if (reason == "appeal_already_pending") {
 		return Tr(
-			u"An appeal is already pending review by Telegram volunteers."_q,
-			u"يوجد طعن قيد المراجعة بالفعل لدى مراجعي Telegram."_q);
+			u"An appeal is already pending review by Telegram."_q,
+			u"يوجد طعن قيد المراجعة بالفعل لدى Telegram."_q);
 	}
 	if (reason == "temp_limit_not_appealable") {
 		return Tr(
-			u"Temporary restriction does not offer an appeal button in @SpamBot."_q,
+			u"Temporary limit does not offer an appeal option in @SpamBot."_q,
 			u"التقييد المؤقت الحالي لا يتيح خيار طعن داخل @SpamBot."_q);
 	}
 	if (reason == "timeout") {
 		return Tr(
-			u"Timed out waiting for @SpamBot reply. You can inspect @SpamBot chat directly."_q,
-			u"انتهت مهلة انتظار رد @SpamBot. يمكنك مراجعة محادثة البوت مباشرة."_q);
+			u"Timed out waiting for @SpamBot reply."_q,
+			u"انتهت مهلة انتظار رد @SpamBot."_q);
 	}
 	if (reason == "captcha_not_confirmed_yet") {
 		return Tr(
-			u"@SpamBot has not confirmed Captcha completion yet. Complete the link or open @SpamBot chat directly."_q,
-			u"لم يؤكد @SpamBot اجتياز الكابتشا بعد. أكمل التحقق أو راجع محادثة @SpamBot."_q);
+			u"Complete the Captcha in browser first — auto-resumes as soon as verified."_q,
+			u"أكمل الكابتشا في المتصفح أولاً — سيستأنف تلقائياً فور التحقق."_q);
 	}
 	if (reason == "unexpected_bot_reply") {
 		return Tr(
-			u"@SpamBot returned an unrecognized prompt — stopped safely. Please check the bot chat."_q,
-			u"أرسل @SpamBot رداً غير متوقع — تم التوقف بأمان. راجع محادثة البوت."_q);
+			u"@SpamBot sent an unexpected prompt — stopped safely. Check bot chat."_q,
+			u"أرسل @SpamBot رسالة غير متوقعة — تم التوقف بأمان. راجع محادثة البوت."_q);
 	}
 	switch (state) {
 	case AppealState::Starting:
-		return Tr(u"Step 1/5: Contacting @SpamBot..."_q, u"الخطوة 1/5: جارٍ التواصل مع @SpamBot..."_q);
+		return Tr(u"Step 1/5 · Contacting @SpamBot..."_q, u"الخطوة 1/5 · جارٍ التواصل مع @SpamBot..."_q);
 	case AppealState::WaitingReply:
 		return Tr(u"Waiting for @SpamBot response..."_q, u"بانتظار رد @SpamBot..."_q);
 	case AppealState::SelectingMistake:
-		return Tr(u"Step 2/5: Selecting 'This is a mistake'..."_q, u"الخطوة 2/5: اختيار 'هذا خطأ'..."_q);
+		return Tr(u"Step 2/5 · Submitting complaint..."_q, u"الخطوة 2/5 · اختيار تقديم الشكوى..."_q);
 	case AppealState::Confirming:
-		return Tr(u"Step 3/5: Confirming appeal request..."_q, u"الخطوة 3/5: تأكيد طلب الطعن..."_q);
+		return Tr(u"Step 3/5 · Confirming appeal..."_q, u"الخطوة 3/5 · تأكيد الطلب..."_q);
 	case AppealState::Denying:
-		return Tr(u"Step 4/5: Responding to spam confirmation..."_q, u"الخطوة 4/5: الرد على سؤال التحقق..."_q);
+		return Tr(u"Step 4/5 · Answering verification..."_q, u"الخطوة 4/5 · الرد على التحقق..."_q);
 	case AppealState::AwaitingCaptchaUser:
 		return Tr(
-			u"Human verification required! Open the Captcha link below, complete it yourself, then click Resume."_q,
-			u"يلزم تحقق بشري! افتح رابط الكابتشا أدناه وأكمله بنفسك، ثم اضغط استئناف."_q);
+			u"Step 4/5 · Complete Captcha in browser — auto-resumes on return!"_q,
+			u"الخطوة 4/5 · أكمل الكابتشا بالمتصفح — سيتم الاستئناف تلقائياً عند العودة!"_q);
 	case AppealState::AwaitingAppealText:
-		return Tr(u"Step 5/5: Sending your appeal explanation..."_q, u"الخطوة 5/5: إرسال نص الطعن..."_q);
+		return Tr(u"Step 5/5 · Sending unique appeal text..."_q, u"الخطوة 5/5 · إرسال نص الطعن..."_q);
 	case AppealState::Submitted:
 		return Tr(
-			u"Appeal submitted to @SpamBot. Final review decision rests solely with Telegram."_q,
-			u"تم إرسال الطعن إلى @SpamBot. القرار النهائي يخضع بالكامل لمراجعي Telegram."_q);
+			u"Appeal submitted! Final decision rests solely with Telegram reviewers."_q,
+			u"تم إرسال الطعن! القرار النهائي يعود حصراً لمراجعي Telegram."_q);
 	case AppealState::Cancelled:
 		return Tr(u"Appeal cancelled."_q, u"تم إلغاء الطعن."_q);
 	case AppealState::Failed:
@@ -236,7 +250,6 @@ void SpamBotAppealManager::persistCooldownNow(uint64 accountId) {
 void SpamBotAppealManager::clearSession(uint64 accountId) {
 	cleanupRuntime(accountId);
 	_overrideError.erase(accountId);
-	// Cancel active flow only — preserve persisted 24h cooldown in UnifiedSettings.
 	if (_core.isActive(accountId)) {
 		(void)_core.cancelAppeal(accountId);
 	}
@@ -244,9 +257,15 @@ void SpamBotAppealManager::clearSession(uint64 accountId) {
 }
 
 QString SpamBotAppealManager::defaultDraftText() const {
-	return Tr(
-		u"Hello, I believe my account was restricted by mistake. I only use Telegram for personal and legitimate communication and do not send spam. Please review my account. Thank you."_q,
-		u"مرحباً، أعتقد أن حسابي تم تقييده بالخطأ. أنا أستخدم تيليجرام للتواصل الشخصي والمشروع فقط ولا أرسل رسائل مزعجة. أرجو مراجعة حسابي وشكراً."_q);
+	return QString::fromStdString(GenerateVariedAppealText(
+		1,
+		static_cast<uint64_t>(QDateTime::currentSecsSinceEpoch() / 60)));
+}
+
+QString SpamBotAppealManager::generateVariedDraftText(uint64 accountId) {
+	const auto seed = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch())
+		^ (++_variationCounter * 0x9e3779b97f4a7c15ULL);
+	return QString::fromStdString(GenerateVariedAppealText(accountId, seed));
 }
 
 void SpamBotAppealManager::startAppeal(uint64 accountId, const QString &appealText) {
@@ -258,11 +277,11 @@ void SpamBotAppealManager::startAppeal(uint64 accountId, const QString &appealTe
 	_overrideError.erase(accountId);
 	if (const auto rtIt = _runtimes.find(accountId);
 		rtIt != _runtimes.end() && rtIt->second && rtIt->second->resolving) {
-		return; // Prevent duplicate concurrent start
+		return;
 	}
 	if (SpamBotChecker::Instance().isChecking(accountId)) {
 		_overrideError[accountId] = Tr(
-			u"Wait for the active @SpamBot health check to finish first."_q,
+			u"Wait for the active @SpamBot check to finish first."_q,
 			u"انتظر اكتمال فحص @SpamBot الجاري أولاً."_q);
 		_changes.fire({});
 		return;
@@ -344,6 +363,7 @@ void SpamBotAppealManager::startWithPeer(
 	rt->botPeerId = botPeerId;
 	rt->generation = generation;
 	rt->sendTimer = std::make_unique<base::Timer>();
+	rt->focusCheckTimer = std::make_unique<base::Timer>();
 	rt->timeoutTimer = std::make_unique<base::Timer>([=] {
 		const auto timeoutAct = _core.checkTimeout(accountId, QDateTime::currentMSecsSinceEpoch());
 		if (timeoutAct.kind == AppealActionKind::Fail) {
@@ -353,6 +373,7 @@ void SpamBotAppealManager::startWithPeer(
 	});
 
 	// Event-driven observer for incoming @SpamBot messages (ZERO polling!)
+	// Automatically detects post-captcha replies and completes the flow seamlessly.
 	session->data().newItemAdded(
 	) | rpl::on_next([=](not_null<HistoryItem*> item) {
 		if (item->history()->peer->id != botPeerId || item->out()) {
@@ -378,6 +399,44 @@ void SpamBotAppealManager::startWithPeer(
 	executeStepAction(accountId, act);
 }
 
+void SpamBotAppealManager::attachCaptchaFocusWatcher(uint64 accountId, SessionRuntime &rt) {
+	if (rt.appFocusConn) {
+		QObject::disconnect(rt.appFocusConn);
+	}
+	const auto gen = rt.generation;
+	rt.appFocusConn = QObject::connect(
+		qApp,
+		&QGuiApplication::applicationStateChanged,
+		[=](Qt::ApplicationState state) {
+			if (state != Qt::ApplicationActive) {
+				return;
+			}
+			const auto it = _runtimes.find(accountId);
+			if (it == _runtimes.end()
+				|| !it->second
+				|| it->second->generation != gen
+				|| !it->second->captchaLinkOpened) {
+				return;
+			}
+			if (_core.stateFor(accountId) != AppealState::AwaitingCaptchaUser) {
+				return;
+			}
+			// Give Telegram push updates 1.2s to arrive, then check latest @SpamBot message automatically.
+			if (it->second->focusCheckTimer) {
+				it->second->focusCheckTimer->setCallback([=] {
+					const auto it2 = _runtimes.find(accountId);
+					if (it2 == _runtimes.end() || !it2->second || it2->second->generation != gen) {
+						return;
+					}
+					if (_core.stateFor(accountId) == AppealState::AwaitingCaptchaUser) {
+						resumeAfterCaptcha(accountId, /*softAutoCheck=*/true);
+					}
+				});
+				it->second->focusCheckTimer->callOnce(1200);
+			}
+		});
+}
+
 void SpamBotAppealManager::executeStepAction(
 		uint64 accountId,
 		const AppealStepAction &action) {
@@ -391,6 +450,7 @@ void SpamBotAppealManager::executeStepAction(
 		const auto gen = rt.generation;
 		const auto text = QString::fromStdString(action.textToSend);
 		rt.timeoutTimer->cancel();
+		if (rt.focusCheckTimer) rt.focusCheckTimer->cancel();
 		if (action.delayMs <= 0) {
 			sendBotText(accountId, text, gen);
 			rt.timeoutTimer->callOnce(_core.config().stepTimeoutMs);
@@ -406,16 +466,15 @@ void SpamBotAppealManager::executeStepAction(
 		}
 	} break;
 	case AppealActionKind::WaitForCaptchaUser: {
-		// Pause ALL timers while human completes Captcha.
 		if (it != _runtimes.end() && it->second) {
-			it->second->sendTimer->cancel();
-			it->second->timeoutTimer->cancel();
+			if (it->second->sendTimer) it->second->sendTimer->cancel();
+			if (it->second->timeoutTimer) it->second->timeoutTimer->cancel();
+			attachCaptchaFocusWatcher(accountId, *it->second);
 		}
 	} break;
 	case AppealActionKind::CompleteSubmitted: {
 		persistCooldownNow(accountId);
 		cleanupRuntime(accountId);
-		// Do NOT spam @SpamBot with an immediate /start right after submitting!
 	} break;
 	case AppealActionKind::Fail: {
 		if (action.statusReason == "appeal_already_pending") {
@@ -481,7 +540,7 @@ void SpamBotAppealManager::sendBotText(uint64 accountId, const QString &text, ui
 	it->second->pendingRequestId = reqId;
 }
 
-void SpamBotAppealManager::resumeAfterCaptcha(uint64 accountId) {
+void SpamBotAppealManager::resumeAfterCaptcha(uint64 accountId, bool softAutoCheck) {
 	if (_core.stateFor(accountId) != AppealState::AwaitingCaptchaUser) {
 		return;
 	}
@@ -490,13 +549,15 @@ void SpamBotAppealManager::resumeAfterCaptcha(uint64 accountId) {
 	if (!session || it == _runtimes.end() || !it->second) {
 		return;
 	}
+	if (it->second->pendingRequestId) {
+		return; // Avoid overlapping history checks
+	}
 	const auto gen = it->second->generation;
 	const auto peer = session->data().peerLoaded(it->second->botPeerId);
 	if (!peer) {
 		return;
 	}
 
-	// Fetch latest 5 messages so we find the newest incoming @SpamBot message even if user sent text.
 	const auto reqId = session->api().request(MTPmessages_GetHistory(
 		peer->input(),
 		MTP_int(0),
@@ -541,7 +602,8 @@ void SpamBotAppealManager::resumeAfterCaptcha(uint64 accountId) {
 		const auto nextAct = _core.resumeAfterCaptcha(
 			accountId,
 			latest,
-			QDateTime::currentMSecsSinceEpoch());
+			QDateTime::currentMSecsSinceEpoch(),
+			softAutoCheck);
 		executeStepAction(accountId, nextAct);
 	}).fail([=](const MTP::Error &) {
 		const auto rtIt = _runtimes.find(accountId);
@@ -549,11 +611,14 @@ void SpamBotAppealManager::resumeAfterCaptcha(uint64 accountId) {
 			return;
 		}
 		rtIt->second->pendingRequestId = 0;
-		const auto nextAct = _core.resumeAfterCaptcha(
-			accountId,
-			std::nullopt,
-			QDateTime::currentMSecsSinceEpoch());
-		executeStepAction(accountId, nextAct);
+		if (!softAutoCheck) {
+			const auto nextAct = _core.resumeAfterCaptcha(
+				accountId,
+				std::nullopt,
+				QDateTime::currentMSecsSinceEpoch(),
+				false);
+			executeStepAction(accountId, nextAct);
+		}
 	}).send();
 	it->second->pendingRequestId = reqId;
 }
@@ -564,11 +629,16 @@ void SpamBotAppealManager::cancelAppeal(uint64 accountId) {
 	executeStepAction(accountId, act);
 }
 
-void SpamBotAppealManager::openCaptchaUrl(uint64 accountId) const {
+void SpamBotAppealManager::openCaptchaUrl(uint64 accountId) {
 	const auto url = QString::fromStdString(_core.captchaUrlFor(accountId));
+	if (const auto it = _runtimes.find(accountId); it != _runtimes.end() && it->second) {
+		it->second->captchaLinkOpened = true;
+		attachCaptchaFocusWatcher(accountId, *it->second);
+	}
 	if (!url.isEmpty()) {
 		QDesktopServices::openUrl(QUrl(url));
 	}
+	_changes.fire({});
 }
 
 void SpamBotAppealManager::copyCaptchaUrl(uint64 accountId) const {
@@ -589,18 +659,27 @@ AppealSnapshot SpamBotAppealManager::snapshotFor(uint64 accountId) const {
 	const auto msg = (errIt != _overrideError.end() && !errIt->second.isEmpty())
 		? errIt->second
 		: LocalizedStatusFor(st, reason);
+	auto autoWatching = false;
+	if (const auto it = _runtimes.find(accountId); it != _runtimes.end() && it->second) {
+		autoWatching = (st == AppealState::AwaitingCaptchaUser) && it->second->captchaLinkOpened;
+	}
 	return AppealSnapshot{
 		.state = st,
 		.statusMessage = msg,
 		.captchaUrl = QString::fromStdString(_core.captchaUrlFor(accountId)),
 		.cooldownRemainingSec = _core.cooldownRemainingMs(accountId, nowMs) / 1000,
+		.stepProgress = ProgressForState(st),
 		.active = _core.isActive(accountId),
+		.autoWatchingCaptcha = autoWatching,
 	};
 }
 
 void SpamBotAppealManager::cleanupRuntime(uint64 accountId) {
 	if (const auto it = _runtimes.find(accountId); it != _runtimes.end()) {
 		if (it->second) {
+			if (it->second->appFocusConn) {
+				QObject::disconnect(it->second->appFocusConn);
+			}
 			if (it->second->pendingRequestId) {
 				if (const auto s = FindSession(accountId)) {
 					s->api().request(it->second->pendingRequestId).cancel();
@@ -609,6 +688,7 @@ void SpamBotAppealManager::cleanupRuntime(uint64 accountId) {
 			}
 			if (it->second->sendTimer) it->second->sendTimer->cancel();
 			if (it->second->timeoutTimer) it->second->timeoutTimer->cancel();
+			if (it->second->focusCheckTimer) it->second->focusCheckTimer->cancel();
 			it->second->lifetime.destroy();
 		}
 		_runtimes.erase(it);

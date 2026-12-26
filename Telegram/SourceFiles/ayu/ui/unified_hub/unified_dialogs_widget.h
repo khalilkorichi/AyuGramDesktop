@@ -12,6 +12,7 @@
 #include "window/section_widget.h"
 
 namespace Ui {
+class CrossButton;
 class IconButton;
 class InputField;
 class ScrollArea;
@@ -60,13 +61,16 @@ private:
 
 	void updateControlsGeometry();
 	void refreshAll();
+	void saveUiState() const;
 
 	const object_ptr<TopBar> _topBar;
 	const object_ptr<Ui::InputField> _search;
+	const object_ptr<Ui::CrossButton> _searchClear;
 	const object_ptr<AccountFilterBar> _accountFilter;
 	const object_ptr<Ui::ScrollArea> _scroll;
 	not_null<ListWidget*> _list;
 	base::Timer _refreshTimer;
+	bool _restoringState = false;
 
 };
 

@@ -118,7 +118,8 @@ public:
 		not_null<::Main::Session*> session,
 		rpl::producer<QString> &&text,
 		bool hasUnread,
-		Fn<bool()> animationPaused);
+		Fn<bool()> animationPaused,
+		int rightReserve = 0);
 
 private:
 	rpl::variable<QString> _text;
@@ -138,7 +139,8 @@ ComposedBadge::ComposedBadge(
 	not_null<::Main::Session*> session,
 	rpl::producer<QString> &&text,
 	bool hasUnread,
-	Fn<bool()> animationPaused)
+	Fn<bool()> animationPaused,
+	int rightReserve)
 : Ui::RpWidget(parent)
 , _text(std::move(text))
 , _badge(
@@ -235,12 +237,13 @@ ComposedBadge::ComposedBadge(
 			+ skip;
 		const auto maxTextWidth = buttonSize.width()
 			- minWidth
-			- st.padding.right();
+			- st.padding.right()
+			- rightReserve;
 
 		const auto finalTextRight = std::min(textRightPosition, maxTextWidth);
 
 		resize(
-			buttonSize.width() - st.padding.right() - finalTextRight,
+			std::max(0, buttonSize.width() - st.padding.right() - rightReserve - finalTextRight),
 			buttonSize.height());
 
 		_badge.move(
@@ -941,7 +944,7 @@ public:
 	AccountHealthIconButton(QWidget *parent, uint64 userId)
 	: AbstractButton(parent)
 	, _userId(userId) {
-		resize(26, 26);
+		resize(22, 22);
 		setCursor(style::cur_pointer);
 		setToolTip(u"Account Health (@SpamBot) — Click for details"_q);
 
@@ -975,38 +978,38 @@ protected:
 			p.drawEllipse(rect().adjusted(1, 1, -1, -1));
 		}
 
-		// Draw crisp mini shield silhouette
+		// Draw crisp compact shield silhouette
 		QPainterPath shield;
 		const auto cx = width() * 0.5;
-		shield.moveTo(cx, 5.5);
-		shield.lineTo(cx + 6.5, 8.0);
-		shield.lineTo(cx + 6.5, 13.0);
-		shield.cubicTo(cx + 6.5, 17.0, cx + 3.2, 19.6, cx, 21.0);
-		shield.cubicTo(cx - 3.2, 19.6, cx - 6.5, 17.0, cx - 6.5, 13.0);
-		shield.lineTo(cx - 6.5, 8.0);
+		shield.moveTo(cx, 4.0);
+		shield.lineTo(cx + 5.8, 6.4);
+		shield.lineTo(cx + 5.8, 11.2);
+		shield.cubicTo(cx + 5.8, 14.8, cx + 2.8, 17.2, cx, 18.4);
+		shield.cubicTo(cx - 2.8, 17.2, cx - 5.8, 14.8, cx - 5.8, 11.2);
+		shield.lineTo(cx - 5.8, 6.4);
 		shield.closeSubpath();
 
-		p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+		p.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
 		p.setBrush(QColor(color.red(), color.green(), color.blue(), 42));
 		p.drawPath(shield);
 
 		// Center indicator mark inside shield
 		if (health.status == S::Clean) {
-			p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-			p.drawLine(QPointF(cx - 2.6, 13.0), QPointF(cx - 0.6, 15.0));
-			p.drawLine(QPointF(cx - 0.6, 15.0), QPointF(cx + 3.0, 11.2));
+			p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+			p.drawLine(QPointF(cx - 2.3, 11.2), QPointF(cx - 0.5, 13.0));
+			p.drawLine(QPointF(cx - 0.5, 13.0), QPointF(cx + 2.6, 9.6));
 		} else if (health.status == S::LimitedTemp
 			|| health.status == S::LimitedPermanent
 			|| health.status == S::Error) {
-			p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap));
-			p.drawLine(QPointF(cx, 10.2), QPointF(cx, 13.6));
+			p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap));
+			p.drawLine(QPointF(cx, 8.6), QPointF(cx, 11.8));
 			p.setPen(Qt::NoPen);
 			p.setBrush(color);
-			p.drawEllipse(QPointF(cx, 16.0), 1.0, 1.0);
+			p.drawEllipse(QPointF(cx, 14.0), 0.95, 0.95);
 		} else {
 			p.setPen(Qt::NoPen);
 			p.setBrush(color);
-			p.drawEllipse(QPointF(cx, 13.2), 1.8, 1.8);
+			p.drawEllipse(QPointF(cx, 11.4), 1.6, 1.6);
 		}
 	}
 
@@ -1041,11 +1044,10 @@ private:
 		st::mainMenuAddAccountButton);
 	const auto raw = result.data();
 
-	constexpr auto kHealthBtnReserve = 30;
+	constexpr auto kHealthBtnReserve = 24;
+	const auto rightReserve = st::mainMenuAccountLine + kHealthBtnReserve;
 	{
-		const auto container = Badge::AddRight(
-			raw,
-			st::mainMenuAccountLine + kHealthBtnReserve);
+		const auto container = Badge::AddRight(raw, rightReserve);
 		const auto composedBadge = Ui::CreateChild<ComposedBadge>(
 			container.get(),
 			raw,
@@ -1053,7 +1055,8 @@ private:
 			std::move(text),
 			!active,
 			[=] { return window->isGifPausedAtLeastFor(
-				Window::GifPauseReason::Layer); });
+				Window::GifPauseReason::Layer); },
+			rightReserve);
 		composedBadge->sizeValue(
 		) | rpl::on_next([=](const QSize &s) {
 			container->resize(s);
@@ -1064,7 +1067,7 @@ private:
 	healthBtn->raise();
 	raw->sizeValue(
 	) | rpl::on_next([=](const QSize &s) {
-		healthBtn->moveToRight(10, (s.height() - healthBtn->height()) / 2, s.width());
+		healthBtn->moveToRight(8, (s.height() - healthBtn->height()) / 2, s.width());
 	}, healthBtn->lifetime());
 	healthBtn->setClickedCallback([=] {
 		if (healthCallback) {

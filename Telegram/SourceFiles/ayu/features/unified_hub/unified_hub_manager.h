@@ -42,6 +42,14 @@ struct ChatMeta {
 	bool pinned = false;
 };
 
+struct UiState {
+	int scrollTop = 0;
+	ID filterUserId = 0;
+	QString filterCategory;
+	int filterScrollX = 0;
+	QString searchQuery;
+};
+
 class Manager final {
 public:
 	static Manager &Instance();
@@ -76,6 +84,16 @@ public:
 
 	[[nodiscard]] int totalUnreadCount() const;
 	[[nodiscard]] int accountUnreadCount(ID userId) const;
+	[[nodiscard]] bool isUserOnline(ID userId, PeerId peerId) const;
+	[[nodiscard]] int onlineUsersCount() const;
+	void refreshOnlineStatuses(bool force = false);
+
+	[[nodiscard]] UiState &uiState() {
+		return _uiState;
+	}
+	[[nodiscard]] const UiState &uiState() const {
+		return _uiState;
+	}
 
 	[[nodiscard]] rpl::producer<> changes() const {
 		return _changes.events();
@@ -96,6 +114,9 @@ private:
 	rpl::event_stream<> _changes;
 	rpl::variable<int> _unreadCount = 0;
 	base::Timer _refreshTimer;
+	UiState _uiState;
+	crl::time _lastOnlineRefreshMs = 0;
+	crl::time _onlineFloodUntilMs = 0;
 
 };
 
