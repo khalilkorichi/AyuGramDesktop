@@ -188,6 +188,10 @@ public:
 	}
 
 protected:
+	int resizeGetHeight(int newWidth) override {
+		return _isGroup ? 58 : 34;
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
@@ -323,8 +327,11 @@ public:
 	}
 
 protected:
-	void paintEvent(QPaintEvent *e) override {
-		auto p = Painter(this);
+	int resizeGetHeight(int newWidth) override {
+		return 38;
+	}
+
+	void paintEvent(QPaintEvent *e) override {		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(rect(), st::boxBg);
 
@@ -421,12 +428,13 @@ public:
 	: RpWidget(parent)
 	, _chips(std::move(chips)) {
 		setMouseTracking(true);
-		layoutChips();
+		const auto h = computeLayout(480);
+		resize(480, h);
 	}
 
 protected:
-	void resizeEvent(QResizeEvent *e) override {
-		layoutChips();
+	int resizeGetHeight(int newWidth) override {
+		return computeLayout(newWidth);
 	}
 
 	void paintEvent(QPaintEvent *e) override {
@@ -487,26 +495,27 @@ protected:
 	}
 
 private:
-	void layoutChips() {
+	int computeLayout(int availWidth) {
 		_rects.resize(_chips.size());
+		if (_chips.empty()) {
+			return 0;
+		}
 		const auto padX = 16;
 		const auto gap = 6;
 		const auto h = 23;
+		const auto maxRight = std::max(availWidth - padX, 240);
 		auto x = padX;
 		auto y = 6;
 		for (auto i = 0; i < int(_chips.size()); ++i) {
 			const auto w = st::dialogsDateFont->width(_chips[i].label) + 18;
-			if (x > padX && x + w > std::max(width() - padX, 240)) {
+			if (x > padX && x + w > maxRight) {
 				x = padX;
 				y += h + gap;
 			}
 			_rects[i] = QRect(x, y, w, h);
 			x += w + gap;
 		}
-		const auto totalH = _chips.empty() ? 0 : (y + h + 6);
-		if (height() != totalH) {
-			resize(width(), totalH);
-		}
+		return y + h + 6;
 	}
 
 	std::vector<Chip> _chips;
@@ -538,6 +547,10 @@ public:
 	}
 
 protected:
+	int resizeGetHeight(int newWidth) override {
+		return 62;
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
@@ -730,6 +743,10 @@ public:
 	}
 
 protected:
+	int resizeGetHeight(int newWidth) override {
+		return 56;
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
@@ -833,7 +850,6 @@ void ShowSearchPlusBox(
 	}
 
 	const auto session = &controller->session();
-	const auto accountId = session->userId().bare;
 	const auto weakCtrl = base::make_weak(controller);
 	const auto weakSession = base::make_weak(session);
 	const auto targetPeerId = targetHistory ? targetHistory->peer->id : PeerId(0);
@@ -880,6 +896,9 @@ void ShowSearchPlusBox(
 			// Live participants fetched from server + loaded messages
 			std::unordered_set<uint64> serverParticipantIds;
 			bool serverParticipantsLoaded = false;
+			std::vector<GroupMessageRef> serverFetchedMsgs;
+			std::unordered_map<int64_t, QString> serverFetchedSnippets;
+			std::unordered_map<int64_t, QString> serverFetchedSenderNames;
 			std::vector<GroupMessageRef> loadedGroupMsgs;
 			std::unordered_map<int64_t, QString> msgSnippets;
 			std::unordered_map<int64_t, QString> msgSenderNames;
@@ -897,6 +916,7 @@ void ShowSearchPlusBox(
 			std::vector<mtpRequestId> syncRequests;
 			std::unique_ptr<base::Timer> staggerTimer;
 			std::unique_ptr<base::Timer> expirySweepTimer;
+			std::unique_ptr<base::Timer> onlineDebounceTimer;
 			std::shared_ptr<Fn<void()>> activeDispatch;
 			int pendingRequests = 0;
 			uint64 searchGen = 0;
@@ -928,11 +948,24 @@ void ShowSearchPlusBox(
 			}
 			st->syncRequests.clear();
 		};
+		const auto triggerLiveSyncFn = std::make_shared<Fn<void()>>();
+		const auto weakTriggerSync = std::weak_ptr<Fn<void()>>(triggerLiveSyncFn);
 		box->lifetime().add([=] {
 			++st->searchGen;
 			++st->syncGen;
-			if (st->expirySweepTimer) st->expirySweepTimer->cancel();
+			if (st->expirySweepTimer) {
+				st->expirySweepTimer->cancel();
+				st->expirySweepTimer.reset();
+			}
+			if (st->onlineDebounceTimer) {
+				st->onlineDebounceTimer->cancel();
+				st->onlineDebounceTimer.reset();
+			}
+			*triggerLiveSyncFn = nullptr;
 			cancelSearchRequests();
+			if (st->staggerTimer) {
+				st->staggerTimer.reset();
+			}
 			cancelSyncRequests();
 		});
 
@@ -942,7 +975,7 @@ void ShowSearchPlusBox(
 		box->lifetime().add([rebuildFn] { *rebuildFn = nullptr; });
 
 		const auto scheduleRebuild = [=] {
-			if (st->rebuildPending) return;
+			if (!weakBox || st->rebuildPending) return;
 			st->rebuildPending = true;
 			crl::on_main([=] {
 				if (!weakBox) return;
@@ -955,7 +988,6 @@ void ShowSearchPlusBox(
 
 		// Pinned Top Section: Hero Banner + Search Input + Tab Strip
 		auto pinnedTop = object_ptr<Ui::VerticalLayout>(box);
-		const auto triggerLiveSyncFn = std::make_shared<Fn<void()>>();
 
 		const auto hero = pinnedTop->add(object_ptr<SearchHeroBanner>(
 			pinnedTop,
@@ -964,9 +996,12 @@ void ShowSearchPlusBox(
 				: Tr(u"Multi-query (word1|word2) · @user · Numeric ID · +phone · t.me/+invite"_q,
 					 u"بحث متعدد (كلمة1|كلمة2) · @معرّف · ID رقمي · رقم هاتف · رابط دعوة"_q),
 			isGroup,
-			[=] {
-				if (*triggerLiveSyncFn) (*triggerLiveSyncFn)();
+			[weakTriggerSync] {
+				if (const auto fn = weakTriggerSync.lock(); fn && *fn) {
+					(*fn)();
+				}
 			}));
+		const auto weakHero = QPointer<SearchHeroBanner>(hero);
 
 		const auto delim = intel.multiQueryDelimiter.isEmpty() ? u"|"_q : intel.multiQueryDelimiter;
 		const auto queryField = pinnedTop->add(
@@ -978,6 +1013,7 @@ void ShowSearchPlusBox(
 					u"كلمة1%1كلمة2  ·  @معرّف / ID / رقم هاتف / رابط دعوة"_q).arg(delim)),
 				QString()),
 			QMargins(16, 4, 16, 6));
+		const auto weakQuery = QPointer<Ui::InputField>(queryField);
 
 		SearchTabBar *tabBarRaw = nullptr;
 		if (isGroup) {
@@ -994,16 +1030,18 @@ void ShowSearchPlusBox(
 					scheduleRebuild();
 				}));
 		}
+		const auto weakTabBar = QPointer<SearchTabBar>(tabBarRaw);
 		box->setPinnedToTopContent(std::move(pinnedTop));
 
 		const auto resultsWrap = box->verticalLayout()->add(
 			object_ptr<Ui::VerticalLayout>(box));
+		const auto weakResults = QPointer<Ui::VerticalLayout>(resultsWrap);
 
 		const auto seedLoadedHistory = [=] {
 			const auto s = weakSession.get();
 			if (!isGroup || !s || !targetPeerId) return;
 			const auto history = s->data().historyLoaded(targetPeerId);
-			if (!history) return;
+			if (!history || !history->peer) return;
 
 			st->loadedGroupMsgs.clear();
 			st->msgSnippets.clear();
@@ -1011,27 +1049,39 @@ void ShowSearchPlusBox(
 			st->msgCountByUser.clear();
 			st->lastMsgDateByUser.clear();
 
-			// Also seed known participants from local cache before server response arrives
+			// Also seed known participants from local cache before server response arrives (bounded)
+			constexpr std::size_t kMaxParticipantSeed = 2000;
 			if (!st->serverParticipantsLoaded) {
 				if (const auto chat = history->peer->asChat()) {
 					for (const auto &u : chat->participants) {
+						if (!u) continue;
 						st->serverParticipantIds.insert(peerToUser(u->id).bare);
+						if (st->serverParticipantIds.size() >= kMaxParticipantSeed) break;
 					}
 				} else if (const auto ch = history->peer->asChannel()) {
 					if (ch->mgInfo) {
 						for (const auto &u : ch->mgInfo->lastParticipants) {
+							if (!u) continue;
 							st->serverParticipantIds.insert(peerToUser(u->id).bare);
+							if (st->serverParticipantIds.size() >= kMaxParticipantSeed) break;
 						}
 					}
 				}
 			}
 
+			std::vector<GroupMessageRef> localMsgs;
+			localMsgs.reserve(500);
+			std::size_t inspected = 0;
+			constexpr std::size_t kMaxInspect = 2000;
 			for (auto bIt = history->blocks.rbegin();
-				bIt != history->blocks.rend() && st->loadedGroupMsgs.size() < 500;
+				bIt != history->blocks.rend() && localMsgs.size() < 500 && inspected < kMaxInspect;
 				++bIt) {
+				if (!*bIt) continue;
 				for (auto mIt = (*bIt)->messages.rbegin();
-					mIt != (*bIt)->messages.rend() && st->loadedGroupMsgs.size() < 500;
+					mIt != (*bIt)->messages.rend() && localMsgs.size() < 500 && inspected < kMaxInspect;
 					++mIt) {
+					++inspected;
+					if (!*mIt) continue;
 					const auto item = (*mIt)->data();
 					if (!item->isRegular()) continue;
 					const auto from = item->from();
@@ -1041,26 +1091,57 @@ void ShowSearchPlusBox(
 					const auto isMember = st->serverParticipantIds.empty()
 						? !user->isInaccessible()
 						: (st->serverParticipantIds.find(uid) != st->serverParticipantIds.end());
-					st->loadedGroupMsgs.push_back(GroupMessageRef{
+					localMsgs.push_back(GroupMessageRef{
 						.msgId = item->id.bare,
 						.senderUserId = uid,
 						.dateSec = item->date(),
 						.senderIsCurrentMember = isMember,
 					});
-					++st->msgCountByUser[uid];
-					st->lastMsgDateByUser[uid] = std::max<int64_t>(st->lastMsgDateByUser[uid], item->date());
 					const auto txt = item->originalText().text.simplified().left(120);
 					st->msgSnippets[item->id.bare] = txt.isEmpty() ? u"[Media]"_q : txt;
 					st->msgSenderNames[item->id.bare] = user->name();
 				}
 			}
+
+			// Merge local history messages + safely fetched server messages (without mutating History!)
+			std::vector<GroupMessageRef> serverCopies;
+			serverCopies.reserve(st->serverFetchedMsgs.size());
+			for (auto ref : st->serverFetchedMsgs) {
+				ref.senderIsCurrentMember = st->serverParticipantIds.empty()
+					? true
+					: (st->serverParticipantIds.find(ref.senderUserId) != st->serverParticipantIds.end());
+				serverCopies.push_back(ref);
+				if (st->msgSnippets.find(ref.msgId) == st->msgSnippets.end()) {
+					if (const auto itS = st->serverFetchedSnippets.find(ref.msgId);
+						itS != st->serverFetchedSnippets.end()) {
+						st->msgSnippets[ref.msgId] = itS->second;
+					}
+				}
+				if (st->msgSenderNames.find(ref.msgId) == st->msgSenderNames.end()) {
+					if (const auto itN = st->serverFetchedSenderNames.find(ref.msgId);
+						itN != st->serverFetchedSenderNames.end()) {
+						st->msgSenderNames[ref.msgId] = itN->second;
+					}
+				}
+			}
+
+			st->loadedGroupMsgs = OnlineMembersTrackerCore::MergeAndBoundGroupMessages(
+				localMsgs,
+				serverCopies,
+				500);
+			for (const auto &ref : st->loadedGroupMsgs) {
+				++st->msgCountByUser[ref.senderUserId];
+				st->lastMsgDateByUser[ref.senderUserId] = std::max<int64_t>(
+					st->lastMsgDateByUser[ref.senderUserId],
+					ref.dateSec);
+			}
 		};
 
 		// Fetch live participants (up to 200 recent active members with fresh server UserStatusOnline!)
-		// + ensure recent history window is populated.
-		*triggerLiveSyncFn = [=] {
+		// + fetch recent history slice into local state (never mutates live History blocks!).
+		*triggerLiveSyncFn = [weakSession, weakBox, isGroup, targetPeerId, st, cancelSyncRequests, seedLoadedHistory, scheduleRebuild] {
 			const auto s = weakSession.get();
-			if (!isGroup || !s || !targetPeerId) return;
+			if (!isGroup || !s || !targetPeerId || !weakBox) return;
 			const auto peer = s->data().peerLoaded(targetPeerId);
 			if (!peer) return;
 
@@ -1130,7 +1211,7 @@ void ShowSearchPlusBox(
 				st->syncRequests.push_back(reqF);
 			}
 
-			// Pull recent 100 messages if history has < 80 messages in memory
+			// Pull recent 100 messages into isolated box state if local history has < 80 messages
 			if (st->loadedGroupMsgs.size() < 80) {
 				++(*pendingSync);
 				const auto reqH = s->api().request(MTPmessages_GetHistory(
@@ -1145,18 +1226,41 @@ void ShowSearchPlusBox(
 				)).done([=](const MTPmessages_Messages &res) {
 					const auto ss = weakSession.get();
 					if (!weakBox || !ss || st->syncGen != gen) return;
-					const auto ingest = [&](const MTPVector<MTPUser> &users, const QVector<MTPMessage> &msgs) {
+					const auto ingest = [&](
+							const MTPVector<MTPUser> &users,
+							const MTPVector<MTPChat> &chats,
+							const QVector<MTPMessage> &msgs) {
 						ss->data().processUsers(users);
-						if (const auto h = ss->data().historyLoaded(targetPeerId)) {
-							for (const auto &m : msgs) {
-								h->owner().addNewMessage(m, MessageFlags(), NewMessageType::Existing);
-							}
+						ss->data().processChats(chats);
+						st->serverFetchedMsgs.clear();
+						st->serverFetchedSnippets.clear();
+						st->serverFetchedSenderNames.clear();
+						for (const auto &m : msgs) {
+							if (m.type() != mtpc_message) continue;
+							const auto &d = m.c_message();
+							const auto fi = d.vfrom_id();
+							if (!fi) continue;
+							const auto fromPid = peerFromMTP(*fi);
+							if (!peerIsUser(fromPid)) continue;
+							const auto uid = peerToUser(fromPid);
+							const auto u = ss->data().userLoaded(uid);
+							if (!u) continue;
+							const auto mid = int64_t(d.vid().v);
+							st->serverFetchedMsgs.push_back(GroupMessageRef{
+								.msgId = mid,
+								.senderUserId = uid.bare,
+								.dateSec = d.vdate().v,
+								.senderIsCurrentMember = true,
+							});
+							const auto txt = qs(d.vmessage()).simplified().left(120);
+							st->serverFetchedSnippets[mid] = txt.isEmpty() ? u"[Media]"_q : txt;
+							st->serverFetchedSenderNames[mid] = u->name();
 						}
 					};
 					res.match(
-						[&](const MTPDmessages_messages &d) { ingest(d.vusers(), d.vmessages().v); },
-						[&](const MTPDmessages_messagesSlice &d) { ingest(d.vusers(), d.vmessages().v); },
-						[&](const MTPDmessages_channelMessages &d) { ingest(d.vusers(), d.vmessages().v); },
+						[&](const MTPDmessages_messages &d) { ingest(d.vusers(), d.vchats(), d.vmessages().v); },
+						[&](const MTPDmessages_messagesSlice &d) { ingest(d.vusers(), d.vchats(), d.vmessages().v); },
+						[&](const MTPDmessages_channelMessages &d) { ingest(d.vusers(), d.vchats(), d.vmessages().v); },
 						[&](const MTPDmessages_messagesNotModified &) {});
 					doneOne();
 				}).fail([=](const MTP::Error &) {
@@ -1242,7 +1346,7 @@ void ShowSearchPlusBox(
 			st->sortedResults.clear();
 			st->pendingRequests = 1;
 			st->activeTab = 3;
-			if (tabBarRaw) tabBarRaw->setActive(3);
+			if (weakTabBar) weakTabBar->setActive(3);
 			scheduleRebuild();
 
 			const auto reqId = ss->api().request(MTPmessages_Search(
@@ -1299,12 +1403,15 @@ void ShowSearchPlusBox(
 			st->activeRequests.push_back(reqId);
 		};
 
-		const auto addMemberCard = [&](const MemberIntel &m) {
+		// IMPORTANT: capture by value [=] (NEVER [&]!) because addMemberCard is captured
+		// inside *rebuildFn and invoked asynchronously after the box init stack frame returns.
+		const auto addMemberCard = [=](const MemberIntel &m) {
+			if (!weakResults) return;
 			const auto uid = m.userId;
 			const auto mName = m.name;
 			const auto hasLocalMsgs = (m.messageCount > 0);
-			resultsWrap->add(object_ptr<MemberIntelCard>(
-				resultsWrap,
+			weakResults->add(object_ptr<MemberIntelCard>(
+				weakResults.data(),
 				weakSession,
 				m,
 				st->selectedSenderId == uid.bare,
@@ -1314,7 +1421,7 @@ void ShowSearchPlusBox(
 						st->selectedSenderName = mName;
 						st->feedFilter = FeedFilterMode::SelectedMember;
 						st->activeTab = 1;
-						if (tabBarRaw) tabBarRaw->setActive(1);
+						if (weakTabBar) weakTabBar->setActive(1);
 						scheduleRebuild();
 					} else {
 						fetchMessagesByUserInGroup(uid, mName);
@@ -1343,13 +1450,14 @@ void ShowSearchPlusBox(
 		};
 
 		*rebuildFn = [=] {
-			if (!weakBox) return;
+			if (!weakBox || !weakResults || !weakQuery) return;
 			const auto s = weakSession.get();
 			if (!s) return;
 
+			const auto resultsWrap = weakResults.data();
 			resultsWrap->clear();
 			const auto nowSec = base::unixtime::now();
-			const auto filterText = queryField->getLastText().trimmed().toLower();
+			const auto filterText = weakQuery->getLastText().trimmed().toLower();
 
 			std::vector<MemberIntel> allMembers;
 			auto onlineNowCount = 0;
@@ -1375,17 +1483,19 @@ void ShowSearchPlusBox(
 					}
 					if (!m.isCurrentMember) ++leftMembersCount;
 				}
-				hero->setStats(
-					onlineNowCount,
-					active15mCount,
-					int(allMembers.size()),
-					int(st->loadedGroupMsgs.size()),
-					st->syncingLive);
-				if (tabBarRaw) {
-					tabBarRaw->setLabel(0, Tr(u"Online (%1)"_q, u"أونلاين (%1)"_q).arg(onlineNowCount));
-					tabBarRaw->setLabel(1, Tr(u"Messages (%1)"_q, u"الرسائل (%1)"_q).arg(int(st->loadedGroupMsgs.size())));
-					tabBarRaw->setLabel(2, Tr(u"Members (%1)"_q, u"الأعضاء (%1)"_q).arg(int(allMembers.size())));
-					tabBarRaw->setLabel(3, st->sortedResults.empty()
+				if (weakHero) {
+					weakHero->setStats(
+						onlineNowCount,
+						active15mCount,
+						int(allMembers.size()),
+						int(st->loadedGroupMsgs.size()),
+						st->syncingLive);
+				}
+				if (weakTabBar) {
+					weakTabBar->setLabel(0, Tr(u"Online (%1)"_q, u"أونلاين (%1)"_q).arg(onlineNowCount));
+					weakTabBar->setLabel(1, Tr(u"Messages (%1)"_q, u"الرسائل (%1)"_q).arg(int(st->loadedGroupMsgs.size())));
+					weakTabBar->setLabel(2, Tr(u"Members (%1)"_q, u"الأعضاء (%1)"_q).arg(int(allMembers.size())));
+					weakTabBar->setLabel(3, st->sortedResults.empty()
 						? Tr(u"Search+"_q, u"بحث متقدم"_q)
 						: Tr(u"Search+ (%1)"_q, u"بحث (%1)"_q).arg(int(st->sortedResults.size())));
 				}
@@ -1777,15 +1887,17 @@ void ShowSearchPlusBox(
 				}
 			}
 
-			resultsWrap->resizeToWidth(box->width());
+			if (weakResults && weakBox) {
+				weakResults->resizeToWidth(weakBox->width());
+			}
 		};
 
 		const auto runSearch = [=] {
 			const auto s = weakSession.get();
 			const auto c = weakCtrl.get();
-			if (!s || !c) return;
+			if (!s || !c || !weakQuery) return;
 
-			const auto raw = queryField->getLastText().trimmed();
+			const auto raw = weakQuery->getLastText().trimmed();
 			if (raw.isEmpty()) {
 				return;
 			}
@@ -1802,7 +1914,7 @@ void ShowSearchPlusBox(
 					if (isGroup && targetPeerId) {
 						st->leftUserCandidateIds = { uid };
 						st->activeTab = 3;
-						if (tabBarRaw) tabBarRaw->setActive(3);
+						if (weakTabBar) weakTabBar->setActive(3);
 						scheduleRebuild();
 					} else {
 						if (weakBox) weakBox->closeBox();
@@ -1861,7 +1973,7 @@ void ShowSearchPlusBox(
 						if (isGroup && targetPeerId && p->isUser()) {
 							st->leftUserCandidateIds = { peerToUser(p->id) };
 							st->activeTab = 3;
-							if (tabBarRaw) tabBarRaw->setActive(3);
+							if (weakTabBar) weakTabBar->setActive(3);
 							scheduleRebuild();
 						} else {
 							if (weakBox) weakBox->closeBox();
@@ -1888,7 +2000,7 @@ void ShowSearchPlusBox(
 			st->sortedResults.clear();
 			st->pendingRequests = int(terms.size());
 			st->activeTab = 3;
-			if (tabBarRaw) tabBarRaw->setActive(3);
+			if (weakTabBar) weakTabBar->setActive(3);
 			scheduleRebuild();
 
 			// Global contact lookup in group mode for departed members
@@ -2088,12 +2200,23 @@ void ShowSearchPlusBox(
 
 		if (isGroup) {
 			seedLoadedHistory();
-			// Live event-driven Online status updates + 15s expiry sweep
+			st->onlineDebounceTimer = std::make_unique<base::Timer>([=] {
+				if (weakBox) {
+					scheduleRebuild();
+				}
+			});
+			// Live event-driven Online status updates (filtered to group members + 300ms debounced)
 			session->changes().peerUpdates(
 				Data::PeerUpdate::Flag::OnlineStatus
 			) | rpl::on_next([=](const Data::PeerUpdate &upd) {
 				if (!weakBox || !upd.peer->isUser()) return;
-				scheduleRebuild();
+				const auto uid = peerToUser(upd.peer->id).bare;
+				const auto tracked = (st->serverParticipantIds.find(uid) != st->serverParticipantIds.end())
+					|| (st->msgCountByUser.find(uid) != st->msgCountByUser.end());
+				if (!tracked) return;
+				if (st->onlineDebounceTimer && !st->onlineDebounceTimer->isActive()) {
+					st->onlineDebounceTimer->callOnce(300);
+				}
 			}, box->lifetime());
 
 			st->expirySweepTimer = std::make_unique<base::Timer>([=] {
@@ -2104,7 +2227,9 @@ void ShowSearchPlusBox(
 			st->expirySweepTimer->callEach(15000);
 
 			// Immediately fetch fresh server participants + recent history window
-			if (*triggerLiveSyncFn) (*triggerLiveSyncFn)();
+			if (const auto fn = weakTriggerSync.lock(); fn && *fn) {
+				(*fn)();
+			}
 		}
 
 		(*rebuildFn)();

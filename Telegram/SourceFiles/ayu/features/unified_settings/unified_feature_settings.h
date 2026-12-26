@@ -9,9 +9,11 @@
 #include <QtCore/QString>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Ayu::UnifiedSettings {
 
@@ -56,6 +58,14 @@ struct IntelligenceSettings {
 	bool roundVideoShowTechnicalDetails = true;
 };
 
+struct VisualAndHubSettings {
+	bool avatarRecencyRingEnabled = true;
+	bool avatarRecencyRingShowHidden = false;
+	bool avatarRecencyRingSmoothGradient = true;
+	bool unifiedInChatAccountSwitcherEnabled = true;
+	bool unifiedHubSortNewestFirst = true;
+};
+
 class Store final {
 public:
 	static Store &Instance();
@@ -79,6 +89,21 @@ public:
 	[[nodiscard]] bool isRoundVideoDetectorEnabledFast() const noexcept {
 		return _roundVideoDetectorEnabledFast.load(std::memory_order_relaxed);
 	}
+	[[nodiscard]] bool isAvatarRecencyRingEnabledFast() const noexcept {
+		return _avatarRecencyRingEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isAvatarRecencyRingShowHiddenFast() const noexcept {
+		return _avatarRecencyRingShowHiddenFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isAvatarRecencyRingSmoothGradientFast() const noexcept {
+		return _avatarRecencyRingSmoothGradientFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isUnifiedInChatAccountSwitcherEnabledFast() const noexcept {
+		return _unifiedInChatAccountSwitcherEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isUnifiedHubSortNewestFirstFast() const noexcept {
+		return _unifiedHubSortNewestFirstFast.load(std::memory_order_relaxed);
+	}
 
 	// Suite A — per-account protection settings
 	[[nodiscard]] AccountProtectionSettings protectionFor(uint64_t accountId) const;
@@ -91,6 +116,14 @@ public:
 	// Suite C — Unified Contacts Activity Log settings
 	[[nodiscard]] ActivityLogSettings activityLog() const;
 	void setActivityLog(const ActivityLogSettings &cfg);
+
+	// Suite D — Avatar Recency Ring & Unified Hub In-Chat Account Switcher settings
+	[[nodiscard]] VisualAndHubSettings visualAndHub() const;
+	void setVisualAndHub(const VisualAndHubSettings &cfg);
+
+	// Persisted (originAccountId, peerIdRaw) -> activeAccountId overrides for Unified Hub
+	[[nodiscard]] std::map<std::pair<uint64_t, uint64_t>, uint64_t> unifiedHubActiveAccounts() const;
+	void setUnifiedHubActiveAccounts(const std::map<std::pair<uint64_t, uint64_t>, uint64_t> &overrides);
 
 	[[nodiscard]] rpl::producer<> changes() const {
 		return _changes.events();
@@ -107,12 +140,19 @@ private:
 	std::unordered_map<uint64_t, AccountProtectionSettings> _protection;
 	IntelligenceSettings _intelligence;
 	ActivityLogSettings _activityLog;
+	VisualAndHubSettings _visualAndHub;
+	std::map<std::pair<uint64_t, uint64_t>, uint64_t> _unifiedHubActiveAccounts;
 
 	std::atomic<bool> _activityLogEnabledFast{ true };
 	std::atomic<bool> _searchPlusEnabledFast{ true };
 	std::atomic<bool> _channelInspectorEnabledFast{ true };
 	std::atomic<bool> _contactSelfNameEnabledFast{ true };
 	std::atomic<bool> _roundVideoDetectorEnabledFast{ true };
+	std::atomic<bool> _avatarRecencyRingEnabledFast{ true };
+	std::atomic<bool> _avatarRecencyRingShowHiddenFast{ false };
+	std::atomic<bool> _avatarRecencyRingSmoothGradientFast{ true };
+	std::atomic<bool> _unifiedInChatAccountSwitcherEnabledFast{ true };
+	std::atomic<bool> _unifiedHubSortNewestFirstFast{ true };
 
 	rpl::event_stream<> _changes;
 };

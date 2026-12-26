@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_feed_events.h"
 #include "api/api_read_metrics.h"
 #include "apiwrap.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "base/platform/base_platform_info.h"
 #include "base/qt/qt_common_adapters.h"
 #include "base/call_delayed.h"
@@ -6706,6 +6707,13 @@ RowDescriptor InnerWidget::chatListEntryLast() const {
 }
 
 void InnerWidget::setupOnlineStatusCheck() {
+	Ayu::UnifiedSettings::Store::Instance().changes(
+	) | rpl::on_next([=] {
+		_rowsScrollCache.clear();
+		_cachedRows.clear();
+		update();
+	}, lifetime());
+
 	session().changes().peerUpdates(
 		Data::PeerUpdate::Flag::OnlineStatus
 		| Data::PeerUpdate::Flag::GroupCall
@@ -6738,7 +6746,7 @@ void InnerWidget::repaintDialogRowCornerStatus(not_null<History*> history) {
 		? st::dialogsOnlineBadgeSize
 		: st::dialogsCallBadgeSize;
 	const auto stroke = st::dialogsOnlineBadgeStroke;
-	const auto updateRect = AyuUserpic::OnlineBadgeRect(
+	auto updateRect = AyuUserpic::OnlineBadgeRect(
 		_st->photoSize,
 		size,
 		stroke
@@ -6748,6 +6756,14 @@ void InnerWidget::repaintDialogRowCornerStatus(not_null<History*> history) {
 		st::defaultDialogRow.padding.left(),
 		st::defaultDialogRow.padding.top()
 	);
+	if (user && Ayu::UnifiedSettings::Store::Instance().isAvatarRecencyRingEnabledFast()) {
+		const auto ringRect = QRect(
+			st::defaultDialogRow.padding.left() - 4,
+			st::defaultDialogRow.padding.top() - 4,
+			_st->photoSize + 8,
+			_st->photoSize + 8);
+		updateRect = updateRect.united(ringRect);
+	}
 	const auto ttlUpdateRect = !history->peer->messagesTTL()
 		? QRect()
 		: Dialogs::CornerBadgeTTLRect(

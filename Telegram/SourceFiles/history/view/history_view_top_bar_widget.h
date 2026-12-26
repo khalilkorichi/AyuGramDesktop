@@ -15,6 +15,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/animations.h"
 #include "ui/rp_widget.h"
 #include "ui/unread_badge.h"
+#include "ui/userpic_view.h"
 
 namespace style {
 struct UserpicButton;
@@ -142,6 +143,8 @@ public:
 protected:
 	void paintEvent(QPaintEvent *e) override;
 	void mousePressEvent(QMouseEvent *e) override;
+	void mouseMoveEvent(QMouseEvent *e) override;
+	void leaveEventHook(QEvent *e) override;
 	void resizeEvent(QResizeEvent *e) override;
 	bool eventFilter(QObject *obj, QEvent *e) override;
 
@@ -296,6 +299,10 @@ private:
 	int _leftTaken = 0;
 	int _rightTaken = 0;
 	int _commonChatAnimX = 0;
+	QRect _unifiedSwitcherRect;
+	bool _unifiedSwitcherHovered = false;
+	mutable Ui::PeerUserpicView _unifiedSwitcherAvatar;
+	mutable Ui::PeerUserpicView _topBarRingUserpic;
 	float64 _titleShownRatio = 1.;
 	bool _animatingMode = false;
 	std::unique_ptr<Ui::InfiniteRadialAnimation> _connecting;

@@ -45,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_feed_events.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/intelligence/contact_self_name.h"
+#include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "api/api_news_interests.h"
 #include "api/api_read_metrics.h"
 #include "api/api_stories.h"
@@ -301,6 +302,7 @@ Application::~Application() {
 	closeAdditionalWindows();
 
 	_private->proxyRotation = nullptr;
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().shutdown();
 	_domain->finish();
 	Ayu::ActivityLog::ContactsActivityTracker::Instance().shutdown();
 	Ayu::Intelligence::ContactSelfNameController::Instance().shutdown();

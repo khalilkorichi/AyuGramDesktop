@@ -341,6 +341,7 @@ void AddAyuGramActions(
 		} else if (const auto user = peerData->asUser();
 			user && !user->isSelf() && !user->isBot()) {
 			const auto targetUid = peerToUser(user->id).bare;
+			const auto targetName = user->name();
 			addCallback(
 				Ayu::UnifiedI18n::Tr(
 					u"Contact Activity Timeline"_q,
@@ -351,6 +352,35 @@ void AddAyuGramActions(
 						targetUid);
 				},
 				&st::menuIconStats);
+
+			const auto actCfg = Ayu::UnifiedSettings::Store::Instance().activityLog();
+			const auto isIgnored = (actCfg.excludedUsers.find(targetUid)
+				!= actCfg.excludedUsers.end());
+			addCallback(
+				isIgnored
+					? Ayu::UnifiedI18n::Tr(
+						u"Unignore in Activity Log"_q,
+						u"إلغاء التجاهل في سجل النشاط"_q)
+					: Ayu::UnifiedI18n::Tr(
+						u"Ignore in Activity Log"_q,
+						u"تجاهل في سجل النشاط"_q),
+				[=] {
+					auto cfg = Ayu::UnifiedSettings::Store::Instance().activityLog();
+					if (isIgnored) {
+						cfg.excludedUsers.erase(targetUid);
+					} else {
+						cfg.excludedUsers.insert(targetUid);
+					}
+					Ayu::UnifiedSettings::Store::Instance().setActivityLog(cfg);
+					sessionController->showToast(isIgnored
+						? Ayu::UnifiedI18n::Tr(
+							u"Resumed activity tracking for %1"_q,
+							u"تم استئناف تتبع نشاط %1"_q).arg(targetName)
+						: Ayu::UnifiedI18n::Tr(
+							u"Ignored %1 in Activity Timeline"_q,
+							u"تم تجاهل نشاط %1 وإخفاؤه من سجل النشاط"_q).arg(targetName));
+				},
+				isIgnored ? &st::menuIconRestore : &st::menuIconBlock);
 		}
 	}
 

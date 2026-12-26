@@ -20,6 +20,11 @@ void ShowActivityTimelineBox(
 	not_null<Window::SessionController*> controller,
 	uint64 filterTargetUserId = 0);
 
+// Opens Ignored Contacts Manager for Unified Contacts Activity Timeline
+// (select specific contacts to ignore so their activity is neither tracked nor shown).
+void ShowIgnoredContactsBox(
+	not_null<Window::SessionController*> controller);
+
 // Opens Unified Power Features Settings (Suites A, B, and C toggles, retention, clear log).
 void ShowUnifiedToolsSettingsBox(
 	not_null<Window::SessionController*> controller);

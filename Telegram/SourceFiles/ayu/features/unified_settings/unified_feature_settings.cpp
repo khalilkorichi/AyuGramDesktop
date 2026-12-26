@@ -64,6 +64,11 @@ void Store::syncFastAtomicsLocked() {
 	_channelInspectorEnabledFast.store(_intelligence.channelInspectorEnabled, std::memory_order_relaxed);
 	_contactSelfNameEnabledFast.store(_intelligence.contactSelfNameEnabled, std::memory_order_relaxed);
 	_roundVideoDetectorEnabledFast.store(_intelligence.roundVideoClientDetectorEnabled, std::memory_order_relaxed);
+	_avatarRecencyRingEnabledFast.store(_visualAndHub.avatarRecencyRingEnabled, std::memory_order_relaxed);
+	_avatarRecencyRingShowHiddenFast.store(_visualAndHub.avatarRecencyRingShowHidden, std::memory_order_relaxed);
+	_avatarRecencyRingSmoothGradientFast.store(_visualAndHub.avatarRecencyRingSmoothGradient, std::memory_order_relaxed);
+	_unifiedInChatAccountSwitcherEnabledFast.store(_visualAndHub.unifiedInChatAccountSwitcherEnabled, std::memory_order_relaxed);
+	_unifiedHubSortNewestFirstFast.store(_visualAndHub.unifiedHubSortNewestFirst, std::memory_order_relaxed);
 }
 
 void Store::loadFromDisk() {
@@ -126,6 +131,36 @@ void Store::loadFromDisk() {
 		_activityLog.excludedUsers = FromJsonUint64Set(act.value(u"excludedUsers"_q).toArray());
 		_activityLog.excludedAccounts = FromJsonUint64Set(act.value(u"excludedAccounts"_q).toArray());
 	}
+
+	if (const auto vh = root.value(u"visualAndHub"_q).toObject(); !vh.isEmpty()) {
+		_visualAndHub.avatarRecencyRingEnabled = vh.value(u"avatarRecencyRingEnabled"_q).toBool(true);
+		_visualAndHub.avatarRecencyRingShowHidden = vh.value(u"avatarRecencyRingShowHidden"_q).toBool(false);
+		_visualAndHub.avatarRecencyRingSmoothGradient = vh.value(u"avatarRecencyRingSmoothGradient"_q).toBool(true);
+		_visualAndHub.unifiedInChatAccountSwitcherEnabled = vh.value(u"unifiedInChatAccountSwitcherEnabled"_q).toBool(true);
+		_visualAndHub.unifiedHubSortNewestFirst = vh.value(u"unifiedHubSortNewestFirst"_q).toBool(true);
+	}
+
+	if (const auto sw = root.value(u"unifiedHubActiveAccounts"_q).toObject(); !sw.isEmpty()) {
+		_unifiedHubActiveAccounts.clear();
+		for (auto it = sw.begin(); it != sw.end(); ++it) {
+			const auto parts = it.key().split(':');
+			if (parts.size() != 2) {
+				continue;
+			}
+			auto ok1 = false;
+			auto ok2 = false;
+			auto ok3 = false;
+			const auto originId = parts[0].toULongLong(&ok1);
+			const auto peerRaw = parts[1].toULongLong(&ok2);
+			const auto activeId = it.value().isString()
+				? it.value().toString().toULongLong(&ok3)
+				: static_cast<uint64_t>(it.value().toDouble(0));
+			if (ok1 && ok2 && originId > 0 && peerRaw > 0 && activeId > 0 && activeId != originId
+				&& (!it.value().isString() || ok3)) {
+				_unifiedHubActiveAccounts[{ originId, peerRaw }] = activeId;
+			}
+		}
+	}
 }
 
 void Store::save() {
@@ -170,6 +205,22 @@ void Store::save() {
 		act[u"excludedUsers"_q] = ToJsonUint64Set(_activityLog.excludedUsers);
 		act[u"excludedAccounts"_q] = ToJsonUint64Set(_activityLog.excludedAccounts);
 		root[u"activityLog"_q] = act;
+
+		QJsonObject vh;
+		vh[u"avatarRecencyRingEnabled"_q] = _visualAndHub.avatarRecencyRingEnabled;
+		vh[u"avatarRecencyRingShowHidden"_q] = _visualAndHub.avatarRecencyRingShowHidden;
+		vh[u"avatarRecencyRingSmoothGradient"_q] = _visualAndHub.avatarRecencyRingSmoothGradient;
+		vh[u"unifiedInChatAccountSwitcherEnabled"_q] = _visualAndHub.unifiedInChatAccountSwitcherEnabled;
+		vh[u"unifiedHubSortNewestFirst"_q] = _visualAndHub.unifiedHubSortNewestFirst;
+		root[u"visualAndHub"_q] = vh;
+
+		QJsonObject sw;
+		for (const auto &[k, activeId] : _unifiedHubActiveAccounts) {
+			if (k.first > 0 && k.second > 0 && activeId > 0 && activeId != k.first) {
+				sw[u"%1:%2"_q.arg(k.first).arg(k.second)] = QString::number(activeId);
+			}
+		}
+		root[u"unifiedHubActiveAccounts"_q] = sw;
 	}
 
 	QDir().mkpath(u"./tdata"_q);
@@ -228,6 +279,35 @@ void Store::setActivityLog(const ActivityLogSettings &cfg) {
 	}
 	save();
 	_changes.fire({});
+}
+
+VisualAndHubSettings Store::visualAndHub() const {
+	std::lock_guard lock(_mutex);
+	return _visualAndHub;
+}
+
+void Store::setVisualAndHub(const VisualAndHubSettings &cfg) {
+	{
+		std::lock_guard lock(_mutex);
+		_visualAndHub = cfg;
+		syncFastAtomicsLocked();
+	}
+	save();
+	_changes.fire({});
+}
+
+std::map<std::pair<uint64_t, uint64_t>, uint64_t> Store::unifiedHubActiveAccounts() const {
+	std::lock_guard lock(_mutex);
+	return _unifiedHubActiveAccounts;
+}
+
+void Store::setUnifiedHubActiveAccounts(
+		const std::map<std::pair<uint64_t, uint64_t>, uint64_t> &overrides) {
+	{
+		std::lock_guard lock(_mutex);
+		_unifiedHubActiveAccounts = overrides;
+	}
+	save();
 }
 
 } // namespace Ayu::UnifiedSettings

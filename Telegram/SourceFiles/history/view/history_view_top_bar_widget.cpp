@@ -77,8 +77,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
 #include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
+#include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "boxes/peers/edit_participants_box.h"
 #include "window/window_controller.h"
 #include "data/data_chat_filters.h"
@@ -227,6 +231,19 @@ TopBarWidget::TopBarWidget(
 	) | rpl::on_next([=] {
 		update();
 	}, lifetime());
+
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().changes(
+	) | rpl::on_next([=] {
+		update();
+	}, lifetime());
+
+	Ayu::UnifiedSettings::Store::Instance().changes(
+	) | rpl::on_next([=] {
+		updateControlsGeometry();
+		update();
+	}, lifetime());
+
+	setMouseTracking(true);
 
 	_back->setAcceptBoth();
 	_back->addClickHandler([=](Qt::MouseButton) {
@@ -654,6 +671,7 @@ void TopBarWidget::paintEvent(QPaintEvent *e) {
 }
 
 void TopBarWidget::paintTopBar(Painter &p) {
+	_unifiedSwitcherRect = QRect();
 	if (!_activeChat.key || _narrowRatio == 1.) {
 		return;
 	}
@@ -774,6 +792,57 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			paintStatus(p, statusleft, statustop, statuswidth, width());
 		}
 	} else if (namePeer) {
+		// Avatar Recency Ring in chat header (Unified Hub + Per-Account Private Chats)
+		if (Ayu::UnifiedSettings::Store::Instance().isAvatarRecencyRingEnabledFast()
+			&& _activeChat.section == Section::History
+			&& namePeer->isUser()) {
+			const auto ringState = Ayu::AvatarRecencyRing::ComputeForPeer(namePeer);
+			if (ringState.visible) {
+				if (_info && !_info->isHidden()) {
+					const auto &infoSt = infoButtonStyle();
+					const auto photoX = (infoSt.photoPosition.x() < 0)
+						? ((_info->width() - infoSt.photoSize) / 2)
+						: infoSt.photoPosition.x();
+					const auto photoY = (infoSt.photoPosition.y() < 0)
+						? ((_info->height() - infoSt.photoSize) / 2)
+						: infoSt.photoPosition.y();
+					const auto rx = _info->x() + photoX;
+					const auto ry = photoY;
+					Ayu::AvatarRecencyRing::PaintRingState(
+						p,
+						QRectF(rx, ry, infoSt.photoSize, infoSt.photoSize),
+						ringState,
+						2.0f,
+						1.8f,
+						true);
+				} else if (namewidth > 120) {
+					const auto avSize = 34;
+					const auto avX = nameleft;
+					const auto avY = (st::topBarHeight - avSize) / 2;
+					namePeer->paintUserpicLeft(
+						p,
+						_topBarRingUserpic,
+						avX,
+						avY,
+						width(),
+						avSize);
+					Ayu::AvatarRecencyRing::PaintRingState(
+						p,
+						QRectF(avX, avY, avSize, avSize),
+						ringState,
+						2.0f,
+						2.0f,
+						true,
+						width());
+					const auto avShift = avSize + 10;
+					nameleft += avShift;
+					statusleft += avShift;
+					namewidth = std::max(0, namewidth - avShift);
+					statuswidth = std::max(0, statuswidth - avShift);
+				}
+			}
+		}
+
 		if (_titleNameVersion < namePeer->nameVersion()) {
 			_titleNameVersion = namePeer->nameVersion();
 			_title.setText(
@@ -965,26 +1034,108 @@ int TopBarWidget::paintUnifiedPills(
 		int left,
 		int top,
 		int availableWidth) {
+	_unifiedSwitcherRect = QRect();
 	auto totalShift = 0;
+	const auto peer = _activeChat.key.peer();
+	const auto userId = static_cast<ID>(session().userId().bare);
+	auto &manager = Ayu::UnifiedHub::Manager::Instance();
+	const auto hubBinding = (peer && !manager.entries().empty())
+		? Ayu::UnifiedAccountSwitcher::Controller::Instance()
+			.findHubBindingForOpenChat(static_cast<uint64_t>(userId), peer->id)
+		: std::nullopt;
+
 	if (_controller->window().unifiedHubMode()) {
-		const auto userId = static_cast<ID>(session().userId().bare);
-		auto &manager = Ayu::UnifiedHub::Manager::Instance();
 		const auto accountName = manager.accountDisplayName(userId);
 		const auto accent = manager.accountAccentColor(userId);
-		const auto pillText = st::dialogsDateFont->elided(
-			accountName,
-			std::min(160, std::max(0, availableWidth / 2)));
-		const auto pillW = st::dialogsDateFont->width(pillText) + 12;
-		const auto pillH = st::dialogsTextFont->height;
-		if (pillW > 0 && pillW < availableWidth) {
+		const auto originId = hubBinding
+			? hubBinding->originAccountId
+			: static_cast<uint64_t>(userId);
+		const auto isSwitched = hubBinding.has_value()
+			&& (Ayu::UnifiedAccountSwitcher::ComputeBadgeKind(
+				originId,
+				static_cast<uint64_t>(userId))
+				== Ayu::UnifiedAccountSwitcher::SwitchBadgeKind::Switched);
+		const auto switcherEnabled = hubBinding.has_value()
+			&& Ayu::UnifiedSettings::Store::Instance()
+				.isUnifiedInChatAccountSwitcherEnabledFast()
+			&& (_activeChat.section == Section::History)
+			&& peer
+			&& !peer->isSelf()
+			&& !showSelectedState()
+			&& !_searchMode;
+
+		const auto pillH = st::dialogsTextFont->height + 2;
+		const auto pillTop = top - 1;
+		const auto avatarSize = 14;
+		const auto chevronW = switcherEnabled ? 12 : 0;
+
+		const auto tagText = isSwitched
+			? Ayu::UnifiedI18n::Tr(u"Switched"_q, u"مُبدّل"_q)
+			: Ayu::UnifiedI18n::Tr(u"Original"_q, u"الأصلي"_q);
+		const auto tagColor = isSwitched
+			? QColor(0x3B, 0x82, 0xF6)
+			: QColor(0x8B, 0x5C, 0xF6);
+		p.setFont(st::dialogsDateFont);
+		const auto tagW = st::dialogsDateFont->width(tagText) + 8;
+
+		const auto maxPillW = std::min(250, std::max(0, availableWidth - 20));
+		const auto showTag = hubBinding.has_value() && (maxPillW >= 120);
+		const auto reservedForDecor = 6 + avatarSize + 5 + (showTag ? (tagW + 5) : 0) + chevronW + 6;
+		const auto nameMaxW = std::max(0, maxPillW - reservedForDecor);
+		const auto isolatedAcc = QChar(0x2068) + accountName + QChar(0x2069);
+		const auto pillText = st::dialogsDateFont->elided(isolatedAcc, nameMaxW);
+		const auto nameActualW = st::dialogsDateFont->width(pillText);
+		const auto pillW = reservedForDecor + nameActualW;
+
+		if (nameMaxW > 12 && pillW > 0 && pillW < availableWidth) {
 			auto hq = PainterHighQualityEnabler(p);
-			const auto pillRect = QRect(left, top, pillW, pillH);
-			p.setPen(Qt::NoPen);
-			p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 42));
-			p.drawRoundedRect(pillRect, 5, 5);
+			const auto pillRect = QRect(left, pillTop, pillW, pillH);
+			p.setPen(_unifiedSwitcherHovered && switcherEnabled
+				? QPen(accent, 1.1)
+				: QPen(QColor(accent.red(), accent.green(), accent.blue(), 80), 1.0));
+			p.setBrush(_unifiedSwitcherHovered && switcherEnabled
+				? QColor(accent.red(), accent.green(), accent.blue(), 58)
+				: QColor(accent.red(), accent.green(), accent.blue(), 32));
+			p.drawRoundedRect(pillRect, 7, 7);
+
+			auto cx = pillRect.left() + 5;
+			const auto avY = pillRect.top() + (pillRect.height() - avatarSize) / 2;
+			session().user()->paintUserpicLeft(
+				p,
+				_unifiedSwitcherAvatar,
+				cx,
+				avY,
+				width(),
+				avatarSize);
+			cx += avatarSize + 5;
+
 			p.setFont(st::dialogsDateFont);
-			p.setPen(accent);
-			p.drawText(pillRect, Qt::AlignCenter, pillText);
+			p.setPen(st::windowFg);
+			p.drawText(
+				QRect(cx, pillRect.top(), nameActualW, pillRect.height()),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				pillText);
+			cx += nameActualW + 5;
+
+			if (showTag) {
+				const auto tRect = QRect(cx, pillRect.top() + 2, tagW, pillRect.height() - 4);
+				p.setPen(Qt::NoPen);
+				p.setBrush(QColor(tagColor.red(), tagColor.green(), tagColor.blue(), 38));
+				p.drawRoundedRect(tRect, 4, 4);
+				p.setPen(tagColor);
+				p.drawText(tRect, Qt::AlignCenter, tagText);
+				cx += tagW + 4;
+			}
+
+			if (switcherEnabled) {
+				const auto chevX = cx + 2.0;
+				const auto chevY = pillRect.center().y() - 1.5;
+				p.setPen(QPen(st::windowSubTextFg->c, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				p.drawLine(QPointF(chevX, chevY), QPointF(chevX + 3.0, chevY + 3.2));
+				p.drawLine(QPointF(chevX + 3.0, chevY + 3.2), QPointF(chevX + 6.0, chevY));
+				_unifiedSwitcherRect = pillRect;
+			}
+
 			p.setFont(st::dialogsTextFont);
 			const auto shift = pillW + 6;
 			left += shift;
@@ -992,11 +1143,11 @@ int TopBarWidget::paintUnifiedPills(
 			availableWidth = std::max(0, availableWidth - shift);
 		}
 	}
-	if (const auto peer = _activeChat.key.peer()) {
-		const auto userId = static_cast<ID>(session().userId().bare);
-		const auto meta = Ayu::UnifiedHub::Manager::Instance().chatMeta(
-			userId,
-			peer->id);
+	if (peer) {
+		const auto metaOwner = (hubBinding && hubBinding->originAccountId)
+			? static_cast<ID>(hubBinding->originAccountId)
+			: userId;
+		const auto meta = manager.chatMeta(metaOwner, peer->id);
 		if (!meta.crmTag.isEmpty() && availableWidth > 40) {
 			const auto tagText = st::dialogsDateFont->elided(
 				meta.crmTag,
@@ -1061,6 +1212,14 @@ void TopBarWidget::mousePressEvent(QMouseEvent *e) {
 		&& !showSelectedState()
 		&& !_chooseForReportReason;
 	if (handleClick) {
+		if (!_unifiedSwitcherRect.isEmpty()
+			&& _unifiedSwitcherRect.contains(e->pos())) {
+			if (const auto peer = _activeChat.key.peer()) {
+				Ayu::UnifiedAccountSwitcher::Controller::Instance()
+					.showAccountPickerBox(_controller, peer);
+			}
+			return;
+		}
 		const auto archiveTop = (_activeChat.section == Section::ChatsList)
 			&& _activeChat.key.folder();
 		if ((_animatingMode && _back->rect().contains(e->pos()))
@@ -1071,6 +1230,39 @@ void TopBarWidget::mousePressEvent(QMouseEvent *e) {
 		} else {
 			infoClicked();
 		}
+	}
+}
+
+void TopBarWidget::mouseMoveEvent(QMouseEvent *e) {
+	const auto overSwitcher = !_unifiedSwitcherRect.isEmpty()
+		&& _unifiedSwitcherRect.contains(e->pos());
+	if (_unifiedSwitcherHovered != overSwitcher) {
+		_unifiedSwitcherHovered = overSwitcher;
+		if (overSwitcher) {
+			const auto peer = _activeChat.key.peer();
+			const auto curId = session().userId().bare;
+			const auto binding = peer
+				? Ayu::UnifiedAccountSwitcher::Controller::Instance()
+					.resolveBindingForOpenChat(curId, peer->id)
+				: Ayu::UnifiedAccountSwitcher::HubAccountBinding{ .originAccountId = curId };
+			const auto originName = Ayu::UnifiedHub::Manager::Instance()
+				.accountDisplayName(static_cast<ID>(binding.originAccountId));
+			setToolTip(Ayu::UnifiedI18n::Tr(
+				u"Switch messaging account (Original: %1)"_q,
+				u"تبديل حساب المراسلة (الأصلي: %1)"_q)
+					.arg(QChar(0x2068) + originName + QChar(0x2069)));
+		} else {
+			setToolTip(QString());
+		}
+		update(_unifiedSwitcherRect.adjusted(-2, -2, 2, 2));
+	}
+}
+
+void TopBarWidget::leaveEventHook(QEvent *e) {
+	if (_unifiedSwitcherHovered) {
+		_unifiedSwitcherHovered = false;
+		setToolTip(QString());
+		update();
 	}
 }
 
@@ -2422,6 +2614,9 @@ void TopBarWidget::updateOnlineDisplay() {
 		_titlePeerText.setText(st::dialogsTextStyle, text);
 		_titlePeerTextOnline = titlePeerTextOnline;
 		updateMembersShowArea();
+		update();
+	} else if (peer->isUser()
+		&& Ayu::UnifiedSettings::Store::Instance().isAvatarRecencyRingEnabledFast()) {
 		update();
 	}
 	updateOnlineDisplayTimer();

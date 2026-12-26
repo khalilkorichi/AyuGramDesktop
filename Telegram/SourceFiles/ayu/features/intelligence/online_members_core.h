@@ -172,6 +172,48 @@ public:
 		return ranked;
 	}
 
+	// Deduplicates and merges local + server-fetched group messages in descending
+	// chronological order (newest first) with a strict upper bound so huge groups
+	// never cause main-thread stalls.
+	[[nodiscard]] static std::vector<GroupMessageRef> MergeAndBoundGroupMessages(
+			const std::vector<GroupMessageRef> &localMsgs,
+			const std::vector<GroupMessageRef> &serverMsgs,
+			std::size_t maxCount = 500) {
+		if (maxCount == 0) {
+			return {};
+		}
+		std::unordered_map<int64_t, GroupMessageRef> byId;
+		byId.reserve(std::min<std::size_t>(localMsgs.size() + serverMsgs.size(), maxCount * 2));
+		for (const auto &m : serverMsgs) {
+			if (m.msgId > 0 && m.senderUserId > 0) {
+				byId[m.msgId] = m;
+			}
+		}
+		// Local messages take precedence (already linked to live History items)
+		for (const auto &m : localMsgs) {
+			if (m.msgId > 0 && m.senderUserId > 0) {
+				byId[m.msgId] = m;
+			}
+		}
+		std::vector<GroupMessageRef> merged;
+		merged.reserve(byId.size());
+		for (const auto &[id, ref] : byId) {
+			merged.push_back(ref);
+		}
+		std::sort(merged.begin(), merged.end(), [](
+				const GroupMessageRef &a,
+				const GroupMessageRef &b) {
+			if (a.dateSec != b.dateSec) {
+				return a.dateSec > b.dateSec;
+			}
+			return a.msgId > b.msgId;
+		});
+		if (merged.size() > maxCount) {
+			merged.resize(maxCount);
+		}
+		return merged;
+	}
+
 	void clearAccount(uint64_t accountId) {
 		_onlineUntilByAccount.erase(accountId);
 	}

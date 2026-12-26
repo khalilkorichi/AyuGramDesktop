@@ -40,6 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
 #include "ayu/features/filters/filters_controller.h"
 #include "ayu/ui/ayu_userpic.h"
 
@@ -768,6 +769,20 @@ void Row::paintUserpic(
 		: false;
 	if (!cornerBadgeShown && !storiesHas) {
 		BasicRow::paintUserpic(p, entry, peer, videoUserpic, context, false);
+		if (peer && peer->isUser()) {
+			Ayu::AvatarRecencyRing::PaintRing(
+				p,
+				QRectF(
+					context.st->padding.left(),
+					context.st->padding.top(),
+					context.st->photoSize,
+					context.st->photoSize),
+				peer,
+				2.0f,
+				1.5f,
+				true,
+				context.width);
+		}
 		if (!peer || !_cornerBadgeShown) {
 			_cornerBadgeUserpic = nullptr;
 		}
@@ -866,6 +881,20 @@ void Row::paintUserpic(
 			subscribed,
 			communityMember,
 			hidden);
+	}
+	if (!storiesHas && peer && peer->isUser()) {
+		Ayu::AvatarRecencyRing::PaintRing(
+			p,
+			QRectF(
+				context.st->padding.left(),
+				context.st->padding.top(),
+				context.st->photoSize,
+				context.st->photoSize),
+			peer,
+			2.0f,
+			1.5f,
+			true,
+			context.width);
 	}
 	p.drawImage(
 		context.st->padding.left() - framePadding,

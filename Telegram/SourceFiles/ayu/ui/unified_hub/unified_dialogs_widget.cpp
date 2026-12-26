@@ -7,8 +7,11 @@
 #include "ayu/ui/unified_hub/unified_dialogs_widget.h"
 
 #include "ayu/ayu_settings.h"
+#include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
+#include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
 #include "base/unique_qptr.h"
 #include "base/unixtime.h"
@@ -302,15 +305,26 @@ public:
 		}
 
 		std::vector<ID> seen;
-		for (const auto &entry : entries) {
-			if (std::find(seen.begin(), seen.end(), entry.userId) == seen.end()) {
-				seen.push_back(entry.userId);
+		auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
+		const auto addAccountPill = [&](ID uid, int customColor) {
+			if (uid && std::find(seen.begin(), seen.end(), uid) == seen.end()) {
+				seen.push_back(uid);
 				_pills.push_back(Pill{
-					.userId = entry.userId,
-					.label = manager.accountDisplayName(entry.userId),
-					.accent = manager.accountAccentColor(entry.userId, entry.customColor),
-					.unread = manager.accountUnreadCount(entry.userId),
+					.userId = uid,
+					.label = manager.accountDisplayName(uid),
+					.accent = manager.accountAccentColor(uid, customColor),
+					.unread = manager.accountUnreadCount(uid),
 				});
+			}
+		};
+		for (const auto &entry : entries) {
+			const auto peerId = PeerIdFromRaw(entry.peerId);
+			const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+				static_cast<uint64_t>(entry.userId),
+				peerId));
+			addAccountPill(effUid, (effUid == entry.userId) ? entry.customColor : -1);
+			if (effUid != entry.userId) {
+				addAccountPill(entry.userId, entry.customColor);
 			}
 		}
 
@@ -698,22 +712,32 @@ public:
 		std::map<std::pair<ID, ID>, Ui::PeerUserpicView> oldViews;
 		for (auto &row : _rows) {
 			oldViews.emplace(
-				std::make_pair(row.userId, row.rawPeerId),
+				std::make_pair(row.originUserId, row.rawPeerId),
 				std::move(row.userpic));
 		}
 		_rows.clear();
 
+		auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 		for (const auto &entry : entries) {
-			if (_filterUserId && entry.userId != _filterUserId) {
+			const auto peerId = PeerIdFromRaw(entry.peerId);
+			const auto originUid = entry.userId;
+			const auto activeUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+				static_cast<uint64_t>(originUid),
+				peerId));
+			const auto isSwitched = (activeUid != originUid);
+
+			if (_filterUserId && originUid != _filterUserId && activeUid != _filterUserId) {
 				continue;
 			}
-			const auto peerId = PeerIdFromRaw(entry.peerId);
-			const auto meta = manager.chatMeta(entry.userId, peerId);
+			const auto meta = manager.chatMeta(originUid, peerId);
 			const auto onlineFilter = (_filterCategory == u"__online__"_q);
 			if (!_filterCategory.isEmpty() && !onlineFilter && meta.category != _filterCategory) {
 				continue;
 			}
-			const auto peer = manager.resolvePeer(entry.userId, peerId);
+			auto peer = manager.resolvePeer(activeUid, peerId);
+			if (!peer && isSwitched) {
+				peer = manager.resolvePeer(originUid, peerId);
+			}
 			const auto u = peer ? peer->asUser() : nullptr;
 			const auto isOnline = u
 				&& !u->isBot()
@@ -723,8 +747,12 @@ public:
 			if (onlineFilter && !isOnline) {
 				continue;
 			}
-			const auto history = manager.resolveHistory(entry.userId, peerId);
-			const auto accountName = manager.accountDisplayName(entry.userId);
+			auto history = manager.resolveHistory(activeUid, peerId);
+			if (!history && isSwitched) {
+				history = manager.resolveHistory(originUid, peerId);
+			}
+			const auto accountName = manager.accountDisplayName(activeUid);
+			const auto originAccountName = manager.accountDisplayName(originUid);
 			const auto title = peer
 				? peer->name()
 				: u"Chat #%1"_q.arg(entry.peerId);
@@ -732,6 +760,7 @@ public:
 			if (!_query.isEmpty()
 				&& !title.toLower().contains(_query)
 				&& !accountName.toLower().contains(_query)
+				&& !originAccountName.toLower().contains(_query)
 				&& !meta.crmTag.toLower().contains(_query)
 				&& !meta.category.toLower().contains(_query)
 				&& !meta.crmNote.toLower().contains(_query)) {
@@ -751,14 +780,17 @@ public:
 			}
 
 			Row row;
-			row.userId = entry.userId;
+			row.originUserId = originUid;
+			row.activeUserId = activeUid;
+			row.isSwitched = isSwitched;
 			row.rawPeerId = entry.peerId;
 			row.peerId = peerId;
 			row.title = title;
 			row.accountName = accountName;
+			row.originAccountName = originAccountName;
 			row.accountColor = manager.accountAccentColor(
-				entry.userId,
-				entry.customColor);
+				activeUid,
+				isSwitched ? -1 : entry.customColor);
 			row.crmTag = meta.crmTag;
 			row.category = meta.category;
 			row.pinned = meta.pinned;
@@ -769,14 +801,15 @@ public:
 			row.timeText = FormatShortTime(lastDate);
 			row.unreadCount = unread;
 
-			if (const auto it = oldViews.find({ entry.userId, entry.peerId });
+			if (const auto it = oldViews.find({ originUid, entry.peerId });
 				it != oldViews.end()) {
 				row.userpic = std::move(it->second);
 			}
 			_rows.push_back(std::move(row));
 		}
 
-		if (AyuSettings::getInstance().unifiedAutoSortByActivity()) {
+		// Default: newest activity first (pinned chats at top, then descending lastDate)
+		if (Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast()) {
 			std::stable_sort(_rows.begin(), _rows.end(), [](
 					const Row &a,
 					const Row &b) {
@@ -839,7 +872,7 @@ protected:
 				continue;
 			}
 			auto &row = _rows[i];
-			const auto isActive = (row.userId == activeUserId
+			const auto isActive = (row.activeUserId == activeUserId
 				&& row.peerId == activePeerId);
 			const auto isHovered = (i == _hovered);
 
@@ -849,17 +882,44 @@ protected:
 				p.fillRect(rowRect, st::dialogsBgOver);
 			}
 
-			// Avatar
+			// Avatar + optional Avatar Recency Ring (O(1))
 			const auto photoX = kRowPaddingX;
 			const auto photoY = y + (kRowHeight - kPhotoSize) / 2;
-			if (const auto peer = manager.resolvePeer(row.userId, row.peerId)) {
-				peer->paintUserpicLeft(
-					p,
-					row.userpic,
-					photoX,
-					photoY,
-					width(),
-					kPhotoSize);
+			auto peer = manager.resolvePeer(row.activeUserId, row.peerId);
+			if (!peer && row.isSwitched) {
+				peer = manager.resolvePeer(row.originUserId, row.peerId);
+			}
+			const auto ringState = peer
+				? Ayu::AvatarRecencyRing::ComputeForPeer(peer)
+				: Ayu::AvatarRecencyRing::RingVisualState{};
+			if (peer) {
+				if (ringState.visible) {
+					const auto inset = 3;
+					const auto innerSize = kPhotoSize - inset * 2;
+					peer->paintUserpicLeft(
+						p,
+						row.userpic,
+						photoX + inset,
+						photoY + inset,
+						width(),
+						innerSize);
+					Ayu::AvatarRecencyRing::PaintRingState(
+						p,
+						QRectF(photoX + inset, photoY + inset, innerSize, innerSize),
+						ringState,
+						2.0f,
+						2.0f,
+						true,
+						width());
+				} else {
+					peer->paintUserpicLeft(
+						p,
+						row.userpic,
+						photoX,
+						photoY,
+						width(),
+						kPhotoSize);
+				}
 			} else {
 				p.setPen(Qt::NoPen);
 				p.setBrush(row.accountColor);
@@ -912,10 +972,13 @@ protected:
 			}
 
 			p.setFont(st::dialogsDateFont);
-			const auto maxPillW = std::min(92, std::max(0, contentWidth / 3));
+			const auto maxPillW = std::min(96, std::max(0, contentWidth / 3));
 			if (maxPillW >= 28) {
+				const auto rawPill = row.isSwitched
+					? (QString::fromUtf8("⇄ ") + QChar(0x2068) + row.accountName + QChar(0x2069))
+					: (QChar(0x2068) + row.accountName + QChar(0x2069));
 				const auto pillText = st::dialogsDateFont->elided(
-					row.accountName,
+					rawPill,
 					std::max(0, maxPillW - 10));
 				const auto pillW = std::min(
 					st::dialogsDateFont->width(pillText) + 10,
@@ -932,9 +995,10 @@ protected:
 			}
 
 			const auto titleAvail = std::max(0, rightEdge1 - contentLeft);
+			const auto isolatedTitle = QChar(0x2068) + row.title + QChar(0x2069);
 			const auto displayTitle = row.pinned
-				? (QString::fromUtf8("📌 ") + row.title)
-				: row.title;
+				? (QString::fromUtf8("📌 ") + isolatedTitle)
+				: isolatedTitle;
 			p.setFont(st::semiboldFont);
 			p.setPen(isActive ? st::dialogsNameFgActive : st::dialogsNameFg);
 			p.drawText(
@@ -1035,7 +1099,7 @@ protected:
 			_onBeforeOpenChat();
 		}
 		const auto &row = _rows[idx];
-		_controller->window().openUnifiedChat(row.userId, row.peerId);
+		_controller->window().openUnifiedChat(row.activeUserId, row.peerId);
 	}
 
 	void contextMenuEvent(QContextMenuEvent *e) override {
@@ -1043,64 +1107,112 @@ protected:
 		if (idx < 0 || idx >= int(_rows.size())) {
 			return;
 		}
-		const auto userId = _rows[idx].userId;
+		const auto originUserId = _rows[idx].originUserId;
+		const auto activeUserId = _rows[idx].activeUserId;
+		const auto isSwitched = _rows[idx].isSwitched;
 		const auto peerId = _rows[idx].peerId;
 		const auto accountName = _rows[idx].accountName;
+		const auto originAccountName = _rows[idx].originAccountName;
 		const auto isPinned = _rows[idx].pinned;
-		const auto autoSort = AyuSettings::getInstance().unifiedAutoSortByActivity();
+		const auto sortNewest = Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast();
 
 		_menu = base::make_unique_q<Ui::PopupMenu>(
 			this,
 			st::popupMenuExpandedSeparator);
 		const auto addAction = Ui::Menu::CreateAddActionCallback(_menu.get());
-		addAction(u"Open Chat"_q, [=] {
+		addAction(Ayu::UnifiedI18n::Tr(u"Open Chat"_q, u"فتح المحادثة"_q), [=] {
 			if (_onBeforeOpenChat) {
 				_onBeforeOpenChat();
 			}
-			_controller->window().openUnifiedChat(userId, peerId);
+			_controller->window().openUnifiedChat(activeUserId, peerId);
 		}, &st::menuIconProfile);
 
+		if (Ayu::UnifiedSettings::Store::Instance().isUnifiedInChatAccountSwitcherEnabledFast()) {
+			addAction(
+				Ayu::UnifiedI18n::Tr(
+					u"Switch Messaging Account..."_q,
+					u"تبديل حساب المراسلة..."_q),
+				[=] {
+					auto peer = Manager::Instance().resolvePeer(activeUserId, peerId);
+					if (!peer) {
+						peer = Manager::Instance().resolvePeer(originUserId, peerId);
+					}
+					if (peer) {
+						Ayu::UnifiedAccountSwitcher::Controller::Instance()
+							.showAccountPickerBox(
+								_controller,
+								peer,
+								static_cast<uint64_t>(originUserId));
+					}
+				},
+				&st::menuIconGroups);
+			if (isSwitched) {
+				addAction(
+					Ayu::UnifiedI18n::Tr(
+						u"Reset to Original (%1)"_q,
+						u"العودة للحساب الأصلي (%1)"_q)
+							.arg(QChar(0x2068) + originAccountName + QChar(0x2069)),
+					[=] {
+						if (_onBeforeOpenChat) {
+							_onBeforeOpenChat();
+						}
+						Ayu::UnifiedAccountSwitcher::Controller::Instance()
+							.switchOpenChatToAccount(
+								_controller,
+								static_cast<uint64_t>(originUserId),
+								peerId,
+								static_cast<uint64_t>(originUserId));
+					},
+					&st::menuIconRestore);
+			}
+		}
+
 		addAction(u"CRM Note & Category..."_q, [=] {
-			ShowChatCrmBox(_controller, userId, peerId);
+			ShowChatCrmBox(_controller, originUserId, peerId);
 		}, &st::menuIconAddToFolder);
 
 		addAction(
 			isPinned ? u"Unpin from Top"_q : u"Pin to Top"_q,
 			[=] {
-				Manager::Instance().toggleChatPinned(userId, peerId);
+				Manager::Instance().toggleChatPinned(originUserId, peerId);
 			},
 			isPinned ? &st::menuIconUnpin : &st::menuIconPin);
 
 		addAction(
-			autoSort
-				? u"Sort: By Activity (Switch to Manual)"_q
-				: u"Sort: Manual (Switch to Activity)"_q,
+			sortNewest
+				? Ayu::UnifiedI18n::Tr(
+					u"Sort: Newest First (Switch to Manual)"_q,
+					u"الترتيب: الأحدث أولاً (تبديل ليدوي)"_q)
+				: Ayu::UnifiedI18n::Tr(
+					u"Sort: Manual (Switch to Newest First)"_q,
+					u"الترتيب: يدوي (تبديل للأحدث أولاً)"_q),
 			[=] {
-				AyuSettings::getInstance().setUnifiedAutoSortByActivity(!autoSort);
-				rebuild();
+				auto s = Ayu::UnifiedSettings::Store::Instance().visualAndHub();
+				s.unifiedHubSortNewestFirst = !sortNewest;
+				Ayu::UnifiedSettings::Store::Instance().setVisualAndHub(s);
 			},
-			&st::menuIconSettings);
+			&st::menuIconSchedule);
 
-		if (!autoSort && idx > 0) {
+		if (!sortNewest && idx > 0) {
 			addAction(u"Move Up"_q, [=] {
-				Manager::Instance().moveChat(userId, peerId, -1);
+				Manager::Instance().moveChat(originUserId, peerId, -1);
 			}, &st::menuIconPin);
 		}
-		if (!autoSort && idx + 1 < int(_rows.size())) {
+		if (!sortNewest && idx + 1 < int(_rows.size())) {
 			addAction(u"Move Down"_q, [=] {
-				Manager::Instance().moveChat(userId, peerId, 1);
+				Manager::Instance().moveChat(originUserId, peerId, 1);
 			}, &st::menuIconUnpin);
 		}
 		addAction(u"Switch to %1"_q.arg(accountName), [=] {
 			_controller->window().setUnifiedHubMode(false);
-			if (const auto account = Manager::Instance().resolveAccount(userId)) {
+			if (const auto account = Manager::Instance().resolveAccount(activeUserId)) {
 				Core::App().domain().maybeActivate(account);
 			}
 		}, &st::menuIconSettings);
 		addAction({
 			.text = u"Remove from Unified Hub"_q,
 			.handler = [=] {
-				Manager::Instance().removeChat(userId, peerId);
+				Manager::Instance().removeChat(originUserId, peerId);
 			},
 			.icon = &st::menuIconDelete,
 			.isAttention = true,
@@ -1110,11 +1222,14 @@ protected:
 
 private:
 	struct Row {
-		ID userId = 0;
+		ID originUserId = 0;
+		ID activeUserId = 0;
+		bool isSwitched = false;
 		ID rawPeerId = 0;
 		PeerId peerId = 0;
 		QString title;
 		QString accountName;
+		QString originAccountName;
 		QColor accountColor;
 		QString crmTag;
 		QString category;
@@ -1265,6 +1380,11 @@ SectionWidget::SectionWidget(
 	}, lifetime());
 
 	Manager::Instance().changes(
+	) | rpl::on_next([=] {
+		refreshAll();
+	}, lifetime());
+
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().changes(
 	) | rpl::on_next([=] {
 		refreshAll();
 	}, lifetime());

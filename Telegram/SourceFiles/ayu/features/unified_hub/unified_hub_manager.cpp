@@ -8,6 +8,7 @@
 
 #include "apiwrap.h"
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_peer.h"
@@ -54,6 +55,7 @@ void Manager::initialize() {
 		return;
 	}
 	_initialized = true;
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().initialize();
 	_entries = AyuDatabase::getAllUnifiedChats();
 	std::sort(_entries.begin(), _entries.end(), [](
 			const UnifiedChatEntry &a,
@@ -127,6 +129,9 @@ void Manager::removeChat(ID userId, PeerId peerId) {
 	}
 	_entries.erase(it, _entries.end());
 	AyuDatabase::removeUnifiedChat(userId, rawPeer);
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().removeEntry(
+		static_cast<uint64_t>(userId),
+		peerId);
 	persistOrder();
 	refreshUnreadCount();
 	if (_entries.empty()) {
@@ -312,10 +317,13 @@ QColor Manager::accountAccentColor(ID userId, int customColor) const {
 
 int Manager::totalUnreadCount() const {
 	auto total = 0;
+	auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 	for (const auto &entry : _entries) {
-		if (const auto history = resolveHistory(
-				entry.userId,
-				PeerIdFromRaw(entry.peerId))) {
+		const auto peerId = PeerIdFromRaw(entry.peerId);
+		const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+			static_cast<uint64_t>(entry.userId),
+			peerId));
+		if (const auto history = resolveHistory(effUid, peerId)) {
 			const auto unread = history->unreadCount();
 			if (unread > 0) {
 				total += unread;
@@ -327,13 +335,16 @@ int Manager::totalUnreadCount() const {
 
 int Manager::accountUnreadCount(ID userId) const {
 	auto total = 0;
+	auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 	for (const auto &entry : _entries) {
-		if (entry.userId != userId) {
+		const auto peerId = PeerIdFromRaw(entry.peerId);
+		const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+			static_cast<uint64_t>(entry.userId),
+			peerId));
+		if (effUid != userId) {
 			continue;
 		}
-		if (const auto history = resolveHistory(
-				entry.userId,
-				PeerIdFromRaw(entry.peerId))) {
+		if (const auto history = resolveHistory(effUid, peerId)) {
 			const auto unread = history->unreadCount();
 			if (unread > 0) {
 				total += unread;
@@ -344,7 +355,11 @@ int Manager::accountUnreadCount(ID userId) const {
 }
 
 bool Manager::isUserOnline(ID userId, PeerId peerId) const {
-	const auto peer = resolvePeer(userId, peerId);
+	const auto effUid = static_cast<ID>(
+		Ayu::UnifiedAccountSwitcher::Controller::Instance().effectiveAccountForEntry(
+			static_cast<uint64_t>(userId),
+			peerId));
+	const auto peer = resolvePeer(effUid, peerId);
 	const auto user = peer ? peer->asUser() : nullptr;
 	if (!user || user->isBot() || user->isSelf()) {
 		return false;
@@ -356,8 +371,13 @@ bool Manager::isUserOnline(ID userId, PeerId peerId) const {
 int Manager::onlineUsersCount() const {
 	auto count = 0;
 	const auto nowSec = base::unixtime::now();
+	auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 	for (const auto &entry : _entries) {
-		const auto peer = resolvePeer(entry.userId, PeerIdFromRaw(entry.peerId));
+		const auto peerId = PeerIdFromRaw(entry.peerId);
+		const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+			static_cast<uint64_t>(entry.userId),
+			peerId));
+		const auto peer = resolvePeer(effUid, peerId);
 		const auto user = peer ? peer->asUser() : nullptr;
 		if (!user || user->isBot() || user->isSelf()) {
 			continue;
@@ -385,17 +405,21 @@ void Manager::refreshOnlineStatuses(bool force) {
 	_lastOnlineRefreshMs = nowMs;
 
 	std::unordered_map<ID, QVector<MTPInputUser>> batches;
+	auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 	for (const auto &entry : _entries) {
 		const auto peerId = PeerIdFromRaw(entry.peerId);
 		if (!peerIsUser(peerId)) {
 			continue;
 		}
-		const auto peer = resolvePeer(entry.userId, peerId);
+		const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+			static_cast<uint64_t>(entry.userId),
+			peerId));
+		const auto peer = resolvePeer(effUid, peerId);
 		const auto user = peer ? peer->asUser() : nullptr;
 		if (!user || user->isBot() || user->isSelf() || user->isInaccessible()) {
 			continue;
 		}
-		auto &vec = batches[entry.userId];
+		auto &vec = batches[effUid];
 		if (vec.size() < 100) {
 			vec.push_back(user->inputUser());
 		}

@@ -312,6 +312,12 @@ set(ayugram_files
         ayu/features/intelligence/round_video_detector.cpp
         ayu/features/intelligence/round_video_detector.h
         ayu/features/intelligence/round_video_detector_core.h
+        ayu/features/avatar_recency_ring/avatar_recency_ring.cpp
+        ayu/features/avatar_recency_ring/avatar_recency_ring.h
+        ayu/features/avatar_recency_ring/avatar_recency_ring_core.h
+        ayu/features/unified_account_switcher/unified_account_switcher.cpp
+        ayu/features/unified_account_switcher/unified_account_switcher.h
+        ayu/features/unified_account_switcher/unified_account_switcher_core.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
         ayu/features/unified_settings/unified_feature_settings.cpp

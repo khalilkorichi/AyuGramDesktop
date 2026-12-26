@@ -12,6 +12,7 @@
 #include <atomic>
 #include <crl/crl_queue.h>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 
 struct sqlite3;
@@ -31,6 +32,7 @@ struct ActivityQueryFilter {
 	uint64_t targetUserId = 0; // 0 = all users
 	FilterCategory category = FilterCategory::All;
 	QString searchText;
+	std::unordered_set<uint64_t> excludedUsers;
 };
 
 // Dedicated local SQLite store (./tdata/ayu_activity.db) running exclusively
@@ -52,6 +54,7 @@ public:
 		Fn<void(std::vector<ContactActivityRecord>)> callbackOnMain);
 
 	void pruneRetention(int retentionDays, int maxRows);
+	void deleteEventsForUser(uint64_t targetUserId, Fn<void()> doneOnMain = nullptr);
 	void clearAll(Fn<void()> doneOnMain = nullptr);
 	void shutdown();
 

@@ -231,6 +231,23 @@ void ActivityLogStore::queryPage(
 			if (filter.targetUserId > 0) {
 				sql += " AND target_user_id = ?";
 			}
+			std::vector<uint64_t> excludedSqlList;
+			if (filter.targetUserId == 0 && !filter.excludedUsers.empty()) {
+				excludedSqlList.reserve(std::min<std::size_t>(filter.excludedUsers.size(), 500));
+				for (const auto uid : filter.excludedUsers) {
+					if (uid > 0 && excludedSqlList.size() < 500) {
+						excludedSqlList.push_back(uid);
+					}
+				}
+				if (!excludedSqlList.empty()) {
+					sql += " AND target_user_id NOT IN (";
+					for (std::size_t i = 0; i < excludedSqlList.size(); ++i) {
+						if (i > 0) sql += ",";
+						sql += "?";
+					}
+					sql += ")";
+				}
+			}
 			switch (filter.category) {
 			case FilterCategory::OnlineOffline:
 				sql += " AND event_type IN (0, 1)";
@@ -269,6 +286,9 @@ void ActivityLogStore::queryPage(
 				if (filter.targetUserId > 0) {
 					sqlite3_bind_int64(stmt, bindIdx++, static_cast<sqlite3_int64>(filter.targetUserId));
 				}
+				for (const auto exUid : excludedSqlList) {
+					sqlite3_bind_int64(stmt, bindIdx++, static_cast<sqlite3_int64>(exUid));
+				}
 				if (hasSearch) {
 					for (int k = 0; k < 4; ++k) {
 						sqlite3_bind_text(stmt, bindIdx++, likePattern.c_str(), -1, SQLITE_TRANSIENT);
@@ -292,6 +312,11 @@ void ActivityLogStore::queryPage(
 					r.oldValue = ColText(stmt, 10);
 					r.newValue = ColText(stmt, 11);
 					r.durationSec = sqlite3_column_int64(stmt, 12);
+					if (filter.targetUserId == 0
+						&& !filter.excludedUsers.empty()
+						&& filter.excludedUsers.find(r.targetUserId) != filter.excludedUsers.end()) {
+						continue;
+					}
 					rows.push_back(std::move(r));
 				}
 				sqlite3_finalize(stmt);
@@ -338,6 +363,43 @@ void ActivityLogStore::pruneRetention(int retentionDays, int maxRows) {
 			sqlite3_bind_int(stmt, 1, cap);
 			sqlite3_step(stmt);
 			sqlite3_finalize(stmt);
+		}
+	});
+}
+
+void ActivityLogStore::deleteEventsForUser(
+		uint64_t targetUserId,
+		Fn<void()> doneOnMain) {
+	if (!targetUserId || _isShutdown.load(std::memory_order_acquire)) {
+		return;
+	}
+	_ioQueue.async([this, targetUserId, cb = std::move(doneOnMain)]() mutable {
+		if (!_isShutdown.load(std::memory_order_acquire) && ensureOpenOnWorker()) {
+			sqlite3_stmt *stmt = nullptr;
+			if (sqlite3_prepare_v2(
+					_db,
+					"DELETE FROM contact_activity_events WHERE target_user_id = ?;",
+					-1,
+					&stmt,
+					nullptr) == SQLITE_OK) {
+				sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(targetUserId));
+				sqlite3_step(stmt);
+				sqlite3_finalize(stmt);
+			}
+			stmt = nullptr;
+			if (sqlite3_prepare_v2(
+					_db,
+					"DELETE FROM contact_snapshots WHERE user_id = ?;",
+					-1,
+					&stmt,
+					nullptr) == SQLITE_OK) {
+				sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(targetUserId));
+				sqlite3_step(stmt);
+				sqlite3_finalize(stmt);
+			}
+		}
+		if (cb && !_isShutdown.load(std::memory_order_acquire)) {
+			crl::on_main(std::move(cb));
 		}
 	});
 }
