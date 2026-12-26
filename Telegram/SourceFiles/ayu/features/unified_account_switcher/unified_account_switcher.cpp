@@ -685,10 +685,10 @@ void Controller::switchOpenChatToAccount(
 	const auto normUname = UsernameResolveCacheCore::NormalizeUsername(username.toStdString());
 	const auto nowSec = static_cast<int64_t>(base::unixtime::now());
 
-	// 1. Check TTL cache first
+	// 1. Check TTL cache first (Quick Win: verify cachedPeerId == currentPeerId!)
 	if (const auto cachedRaw = _resolveCache.lookupCachedPeer(targetAccountId, normUname, nowSec)) {
 		const auto cachedPeerId = PeerId(*cachedRaw);
-		if (IsPeerLocallyReachable(targetSession, cachedPeerId)) {
+		if (cachedPeerId == currentPeerId && IsPeerLocallyReachable(targetSession, cachedPeerId)) {
 			setActiveAccountForEntry(effectiveOrigin, currentPeerId, targetAccountId);
 			controller->window().openUnifiedChat(
 				static_cast<long long>(targetAccountId),

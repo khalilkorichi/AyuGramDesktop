@@ -7,7 +7,9 @@
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
 
 #include "ayu/features/activity_log/activity_log_store.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_changes.h"
@@ -19,7 +21,12 @@
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
 
+#include <QtCore/QDate>
 #include <QtCore/QDateTime>
 
 namespace Ayu::ActivityLog {
@@ -130,6 +137,7 @@ void ContactsActivityTracker::syncConfig() {
 	// Lazily initialize SQLite snapshots only once feature is enabled.
 	if (!_dbSeeded) {
 		_dbSeeded = true;
+		_todayJulianDay = QDate::currentDate().toJulianDay();
 		ActivityLogStore::Instance().initialize([=](std::vector<ContactSnapshot> snaps) {
 			for (auto &snap : snaps) {
 				_engine.seedSnapshot(std::move(snap), /*fromPersistentDb=*/true);
@@ -137,6 +145,11 @@ void ContactsActivityTracker::syncConfig() {
 			const auto cur = UnifiedSettings::Store::Instance().activityLog();
 			if (cur.enabled) {
 				ActivityLogStore::Instance().pruneRetention(cur.retentionDays, cur.maxRows);
+			}
+		});
+		ActivityLogStore::Instance().queryTodayEventCount([=](int count) {
+			if (QDate::currentDate().toJulianDay() == _todayJulianDay) {
+				_todayCount = std::max(_todayCount.current(), count);
 			}
 		});
 	}
@@ -297,9 +310,129 @@ void ContactsActivityTracker::onRawSendAction(
 	}
 }
 
+void ContactsActivityTracker::maybeEmitWatchlistToast(
+		const ContactActivityRecord &rec) {
+	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
+		return;
+	}
+	const auto &store = UnifiedSettings::Store::Instance();
+	if (!store.isActivityLogEnabledFast()
+		|| !store.isWatchlistLiveToastEnabledFast()
+		|| !store.hasWatchlistUsersFast()) {
+		return;
+	}
+	if (rec.type != EventType::Online && rec.type != EventType::TypingGroup) {
+		return;
+	}
+	const auto cfg = store.activityLog();
+	if (!_watchlistToastGate.shouldEmit(
+			cfg.enabled,
+			cfg.watchlistLiveToastEnabled,
+			rec.targetUserId,
+			rec.type,
+			cfg.watchlistUsers,
+			cfg.excludedUsers,
+			rec.timestampMs,
+			static_cast<int64_t>(cfg.watchlistToastCooldownSec) * 1000LL)) {
+		return;
+	}
+
+	const auto win = Core::App().activePrimaryWindow();
+	if (!win) {
+		return;
+	}
+	auto &hub = Ayu::UnifiedHub::Manager::Instance();
+	const auto accId = static_cast<ID>(rec.accountId);
+	const auto sess = hub.resolveSession(accId);
+	const auto user = sess ? sess->data().userLoaded(UserId(rec.targetUserId)) : nullptr;
+	const auto rawName = user ? user->name() : u"User #%1"_q.arg(rec.targetUserId);
+	const auto isoName = QChar(0x2068) + rawName + QChar(0x2069);
+
+	QString body;
+	if (rec.type == EventType::Online) {
+		body = Ayu::UnifiedI18n::Tr(
+			u"★ %1 is online now — "_q,
+			u"★ %1 متصل الآن — "_q).arg(isoName);
+	} else {
+		const auto groupTitle = QString::fromStdString(rec.chatTitle);
+		const auto isoGroup = groupTitle.isEmpty()
+			? Ayu::UnifiedI18n::Tr(u"shared group"_q, u"مجموعة مشتركة"_q)
+			: (QChar(0x2068) + groupTitle + QChar(0x2069));
+		body = Ayu::UnifiedI18n::Tr(
+			u"★ %1 is typing in %2 — "_q,
+			u"★ %1 يكتب في %2 — "_q).arg(isoName, isoGroup);
+	}
+
+	TextWithEntities text;
+	text.append(body);
+	text.append(Ui::Text::Link(
+		Ayu::UnifiedI18n::Tr(u"Open"_q, u"فتح"_q),
+		u"internal:watchlist_jump"_q));
+
+	const auto targetUid = rec.targetUserId;
+	const auto targetChatId = rec.chatId;
+	const auto isGroupEvent = (rec.type == EventType::TypingGroup && targetChatId != 0);
+
+	Ui::Toast::Config toastCfg;
+	toastCfg.text = std::move(text);
+	toastCfg.duration = 4500;
+	toastCfg.acceptinput = true;
+	// FlatLabel::dragActionFinish activates default ClickHandler when filter returns true,
+	// and suppresses activation when filter returns false.
+	toastCfg.filter = crl::guard(win, [win, accId, targetUid, targetChatId, isGroupEvent](
+			const ClickHandlerPtr &,
+			Qt::MouseButton button) {
+		if (button != Qt::LeftButton) {
+			return true;
+		}
+		crl::on_main(win, [win, accId, targetUid, targetChatId, isGroupEvent] {
+			auto &h = Ayu::UnifiedHub::Manager::Instance();
+			const auto targetAcc = h.resolveAccount(accId);
+			if (!targetAcc) {
+				return;
+			}
+			if (win->unifiedHubMode()) {
+				win->setUnifiedHubMode(false);
+			}
+			const auto expectedBare = static_cast<uint64>(accId);
+			win->invokeForSessionController(
+				targetAcc,
+				nullptr,
+				[expectedBare, targetUid, targetChatId, isGroupEvent](
+						not_null<Window::SessionController*> ctrl) {
+					if (ctrl->session().userId().bare != expectedBare) {
+						return;
+					}
+					auto &data = ctrl->session().data();
+					if (isGroupEvent) {
+						if (const auto gp = data.peerLoaded(PeerId(targetChatId))) {
+							ctrl->showPeerHistory(gp);
+							return;
+						}
+					}
+					if (const auto u = data.userLoaded(UserId(targetUid))) {
+						ctrl->showPeerHistory(u);
+					}
+				});
+		});
+		return false;
+	});
+	win->showToast(std::move(toastCfg));
+}
+
 void ContactsActivityTracker::queueEvent(
 		ContactActivityRecord rec,
 		std::optional<ContactSnapshot> updatedSnap) {
+	maybeEmitWatchlistToast(rec);
+
+	const auto today = QDate::currentDate().toJulianDay();
+	if (today != _todayJulianDay) {
+		_todayJulianDay = today;
+		_todayCount = 1;
+	} else {
+		_todayCount = _todayCount.current() + 1;
+	}
+
 	_pendingEvents.push_back(std::move(rec));
 	if (updatedSnap.has_value()) {
 		_pendingSnapshots[updatedSnap->userId] = std::move(*updatedSnap);
@@ -309,6 +442,11 @@ void ContactsActivityTracker::queueEvent(
 	} else if (!_flushTimer.isActive()) {
 		_flushTimer.callOnce(kFlushIntervalMs);
 	}
+}
+
+void ContactsActivityTracker::resetTodayCount() {
+	_todayJulianDay = QDate::currentDate().toJulianDay();
+	_todayCount = 0;
 }
 
 void ContactsActivityTracker::flushNow() {

@@ -7,10 +7,14 @@
 #include "ayu/features/activity_log/activity_timeline_box.h"
 
 #include "ayu/features/activity_log/activity_log_store.h"
+#include "ayu/features/activity_log/contact_insights_core.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/avatar_recency_ring/avatar_recency_ring_core.h"
+#include "ayu/features/intelligence/advanced_search_box.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_forum.h"
@@ -49,9 +53,13 @@
 #include <QtCore/QDate>
 #include <QtCore/QDateTime>
 #include <QtCore/QPointer>
+#include <QtGui/QLinearGradient>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPen>
+#include <QtGui/QWheelEvent>
+#include <QtWidgets/QFileDialog>
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 
 namespace Ayu::ActivityLog {
@@ -90,6 +98,16 @@ constexpr auto kPageSize = 50;
 	return Tr(u"%1h %2m"_q, u"%1س %2د"_q).arg(m / 60).arg(m % 60);
 }
 
+[[nodiscard]] QString FormatThresholdMinutes(int mins) {
+	if (mins < 60) {
+		return Tr(u"%1m"_q, u"%1د"_q).arg(mins);
+	}
+	if (mins % 60 == 0) {
+		return Tr(u"%1h"_q, u"%1س"_q).arg(mins / 60);
+	}
+	return Tr(u"%1h %2m"_q, u"%1س %2د"_q).arg(mins / 60).arg(mins % 60);
+}
+
 [[nodiscard]] QColor EventAccentColor(EventType t) {
 	switch (t) {
 	case EventType::Online: return QColor(0x22, 0xC5, 0x5E);
@@ -125,19 +143,20 @@ constexpr auto kPageSize = 50;
 			.arg(sub.isEmpty() ? u"typing"_q : sub);
 	case EventType::TypingGroup:
 		return Tr(u"✎ %1 in %2"_q, u"✎ نشاط (%1) في %2"_q)
-			.arg(sub.isEmpty() ? u"typing"_q : sub, chat.isEmpty() ? u"shared group"_q : chat);
+			.arg(sub.isEmpty() ? u"typing"_q : sub, chat.isEmpty() ? u"shared group"_q : IsolateBidi(chat));
 	case EventType::NameChange:
-		return Tr(u"👤 Name changed: %1 → %2"_q, u"👤 غيّر اسمه: %1 ← %2"_q).arg(oldV, newV);
+		return Tr(u"👤 Name changed: %1 → %2"_q, u"👤 غيّر اسمه: %1 ← %2"_q)
+			.arg(IsolateBidi(oldV), IsolateBidi(newV));
 	case EventType::UsernameChange:
 		return Tr(u"@ Username changed: @%1 → @%2"_q, u"@ غيّر معرّفه: @%1 ← @%2"_q).arg(oldV, newV);
 	case EventType::PhotoChange:
 		return Tr(u"🖼 Changed profile photo"_q, u"🖼 غيّر صورته الشخصية"_q);
 	case EventType::GroupMessage:
 		return Tr(u"💬 Sent message in %1"_q, u"💬 أرسل رسالة في %1"_q)
-			.arg(chat.isEmpty() ? u"shared group"_q : chat);
+			.arg(chat.isEmpty() ? u"shared group"_q : IsolateBidi(chat));
 	case EventType::GroupJoinLeave:
 		return Tr(u"👥 Join/Leave in %1"_q, u"👥 انضمام/مغادرة في %1"_q)
-			.arg(chat.isEmpty() ? u"shared group"_q : chat);
+			.arg(chat.isEmpty() ? u"shared group"_q : IsolateBidi(chat));
 	}
 	return QString();
 }
@@ -154,77 +173,824 @@ constexpr auto kPageSize = 50;
 }
 
 void NavigateToEvent(
-		not_null<Window::SessionController*> controller,
-		const ContactActivityRecord &r) {
-	auto &hub = Ayu::UnifiedHub::Manager::Instance();
-	const auto accId = static_cast<ID>(r.accountId);
-	const auto targetAccount = hub.resolveAccount(accId);
-	if (!targetAccount) {
-		controller->showToast(Tr(
-			u"Observer account is not currently logged in."_q,
-			u"الحساب الراصد غير مسجل الدخول حالياً."_q));
-		return;
-	}
+		not_null<Window::Controller*> window,
+		ContactActivityRecord r) {
+	crl::on_main(window, [window, r = std::move(r)] {
+		auto &hub = Ayu::UnifiedHub::Manager::Instance();
+		const auto accId = static_cast<ID>(r.accountId);
+		const auto targetAccount = hub.resolveAccount(accId);
+		const auto currentCtrl = window->sessionController();
+		if (!targetAccount) {
+			if (currentCtrl) {
+				currentCtrl->showToast(Tr(
+					u"Observer account is not currently logged in."_q,
+					u"الحساب الراصد غير مسجل الدخول حالياً."_q));
+			}
+			return;
+		}
 
-	auto &window = controller->window();
-	if (window.unifiedHubMode()) {
-		window.setUnifiedHubMode(false);
-	}
+		if (window->unifiedHubMode()) {
+			window->setUnifiedHubMode(false);
+		}
 
-	const auto openInSession = [=](not_null<Window::SessionController*> activeCtrl) {
-		auto &data = activeCtrl->session().data();
-		if (r.type == EventType::GroupMessage
-			|| r.type == EventType::TypingGroup
-			|| r.type == EventType::GroupJoinLeave) {
-			if (const auto gp = data.peerLoaded(PeerId(r.chatId))) {
-				if (r.topicId > 0) {
-					if (const auto forum = gp->forum()) {
-						if (const auto topic = forum->topicFor(MsgId(r.topicId))) {
-							activeCtrl->showTopic(
-								topic,
-								r.messageId > 0 ? MsgId(r.messageId) : ShowAtUnreadMsgId,
-								Window::SectionShow::Way::Forward);
-							return;
+		const auto openInSession = [r](not_null<Window::SessionController*> activeCtrl) {
+			auto &data = activeCtrl->session().data();
+			if (r.type == EventType::GroupMessage
+				|| r.type == EventType::TypingGroup
+				|| r.type == EventType::GroupJoinLeave) {
+				if (const auto gp = data.peerLoaded(PeerId(r.chatId))) {
+					if (r.topicId > 0) {
+						if (const auto forum = gp->forum()) {
+							if (const auto topic = forum->topicFor(MsgId(r.topicId))) {
+								activeCtrl->showTopic(
+									topic,
+									r.messageId > 0 ? MsgId(r.messageId) : ShowAtUnreadMsgId,
+									Window::SectionShow::Way::Forward);
+								return;
+							}
 						}
 					}
+					if (r.messageId > 0) {
+						activeCtrl->showPeerHistory(
+							gp,
+							Window::SectionShow::Way::Forward,
+							MsgId(r.messageId));
+					} else {
+						activeCtrl->showPeerHistory(gp);
+					}
+					return;
 				}
-				if (r.messageId > 0) {
-					activeCtrl->showPeerHistory(
-						gp,
-						Window::SectionShow::Way::Forward,
-						MsgId(r.messageId));
+			}
+			if (const auto u = data.userLoaded(UserId(r.targetUserId))) {
+				if (r.type == EventType::NameChange
+					|| r.type == EventType::UsernameChange
+					|| r.type == EventType::PhotoChange) {
+					activeCtrl->showPeerInfo(u);
 				} else {
-					activeCtrl->showPeerHistory(gp);
+					activeCtrl->showPeerHistory(u);
+				}
+				return;
+			}
+			activeCtrl->showToast(Tr(
+				u"Target user/chat is not cached in this session yet."_q,
+				u"لم يتم تحميل هذه المحادثة في الجلسة بعد."_q));
+		};
+
+		const auto expectedAccId = r.accountId;
+		window->invokeForSessionController(
+			targetAccount,
+			nullptr,
+			[expectedAccId, openInSession](not_null<Window::SessionController*> nextCtrl) {
+				if (nextCtrl->session().userId().bare != expectedAccId) {
+					return;
+				}
+				openInSession(nextCtrl);
+			});
+	});
+}
+
+// Reusable Segmented Tab Bar (pinned top chrome)
+class SegmentedTabBar final : public Ui::RpWidget {
+public:
+	SegmentedTabBar(
+		QWidget *parent,
+		std::vector<QString> labels,
+		Fn<void(int)> onChange,
+		int initialActive = 0)
+	: RpWidget(parent)
+	, _labels(std::move(labels))
+	, _onChange(std::move(onChange))
+	, _active(std::clamp(initialActive, 0, std::max(0, int(_labels.size()) - 1))) {
+		setMouseTracking(true);
+		resize(width(), 38);
+	}
+
+	void setActive(int idx) {
+		if (idx >= 0 && idx < int(_labels.size()) && _active != idx) {
+			_active = idx;
+			update();
+		}
+	}
+
+	void setLabel(int idx, const QString &lbl) {
+		if (idx >= 0 && idx < int(_labels.size()) && _labels[idx] != lbl) {
+			_labels[idx] = lbl;
+			update();
+		}
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		return 38;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		if (_labels.empty()) return;
+		const auto padX = 16;
+		const auto inner = QRect(padX, 4, std::max(0, width() - padX * 2), 28);
+		p.setPen(Qt::NoPen);
+		p.setBrush(st::windowBg);
+		p.drawRoundedRect(inner, 9, 9);
+
+		const auto n = int(_labels.size());
+		const auto segW = inner.width() / n;
+		_rects.resize(n);
+		p.setFont(st::dialogsDateFont);
+		for (auto i = 0; i < n; ++i) {
+			const auto x = inner.left() + i * segW;
+			const auto w = (i == n - 1) ? (inner.right() - x + 1) : segW;
+			const auto r = QRect(x + 2, inner.top() + 2, std::max(0, w - 4), inner.height() - 4);
+			_rects[i] = r;
+			const auto act = (i == _active);
+			const auto hov = (i == _hovered);
+			if (act) {
+				p.setPen(Qt::NoPen);
+				p.setBrush(st::windowBgActive);
+				p.drawRoundedRect(r, 7, 7);
+			} else if (hov) {
+				p.setPen(Qt::NoPen);
+				p.setBrush(st::windowBgOver);
+				p.drawRoundedRect(r, 7, 7);
+			}
+			p.setPen(act ? Qt::white : st::windowFg->c);
+			p.drawText(
+				r,
+				Qt::AlignCenter,
+				st::dialogsDateFont->elided(_labels[i], std::max(0, r.width() - 6)));
+		}
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		auto found = -1;
+		for (auto i = 0; i < int(_rects.size()); ++i) {
+			if (_rects[i].contains(e->pos())) {
+				found = i;
+				break;
+			}
+		}
+		if (_hovered != found) {
+			_hovered = found;
+			setCursor(found >= 0 ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hovered >= 0) {
+			_hovered = -1;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) return;
+		for (auto i = 0; i < int(_rects.size()); ++i) {
+			if (_rects[i].contains(e->pos())) {
+				if (_active != i) {
+					_active = i;
+					update();
+					if (_onChange) _onChange(i);
 				}
 				return;
 			}
 		}
-		if (const auto u = data.userLoaded(UserId(r.targetUserId))) {
-			if (r.type == EventType::NameChange
-				|| r.type == EventType::UsernameChange
-				|| r.type == EventType::PhotoChange) {
-				activeCtrl->showPeerInfo(u);
-			} else {
-				activeCtrl->showPeerHistory(u);
-			}
-			return;
-		}
-		activeCtrl->showToast(Tr(
-			u"Target user/chat is not cached in this session yet."_q,
-			u"لم يتم تحميل هذه المحادثة في الجلسة بعد."_q));
+	}
+
+private:
+	std::vector<QString> _labels;
+	std::vector<QRect> _rects;
+	Fn<void(int)> _onChange;
+	int _active = 0;
+	int _hovered = -1;
+};
+
+// Single-row horizontally scrollable Account Chip Strip (~36px, wheel + drag + ‹/› arrows + fade)
+class AccountChipStrip final : public Ui::RpWidget {
+public:
+	struct Item {
+		uint64_t accountId = 0;
+		QString label;
+		QColor accent;
 	};
 
-	if (controller->session().userId().bare != r.accountId) {
-		Core::App().domain().activate(targetAccount);
-		crl::on_main(&window, [w = &window, openInSession] {
-			if (const auto nextCtrl = w->sessionController()) {
-				openInSession(nextCtrl);
-			}
-		});
-	} else {
-		openInSession(controller);
+	AccountChipStrip(
+		QWidget *parent,
+		std::vector<Item> items,
+		Fn<void(uint64_t)> onSelect)
+	: RpWidget(parent)
+	, _items(std::move(items))
+	, _onSelect(std::move(onSelect)) {
+		setMouseTracking(true);
+		resize(width(), _items.size() > 1 ? 36 : 0);
 	}
-}
+
+	void setSelectedAccount(uint64_t accId) {
+		if (_selectedAccountId != accId) {
+			_selectedAccountId = accId;
+			update();
+		}
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		layoutPills(newWidth);
+		return (_items.size() <= 1) ? 0 : 36;
+	}
+
+	void resizeEvent(QResizeEvent *) override {
+		layoutPills(width());
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+		if (_items.size() <= 1 || height() <= 0) {
+			return;
+		}
+
+		p.save();
+		p.setClipRect(QRect(4, 0, std::max(0, width() - 8), height() - st::lineWidth));
+		p.setFont(st::dialogsDateFont);
+		for (auto i = 0; i < int(_items.size()); ++i) {
+			const auto &item = _items[i];
+			const auto r = _rects[i].translated(-_scrollX, 0);
+			if (r.right() < 0 || r.left() > width()) continue;
+			const auto active = (item.accountId == _selectedAccountId);
+			const auto hovered = (i == _hovered) && !_dragMoved;
+			const QColor bg = active
+				? item.accent
+				: hovered
+				? st::windowBgOver->c
+				: QColor(item.accent.red(), item.accent.green(), item.accent.blue(), 26);
+			p.setPen(active
+				? Qt::NoPen
+				: QPen(QColor(item.accent.red(), item.accent.green(), item.accent.blue(), 68), 1.0));
+			p.setBrush(bg);
+			p.drawRoundedRect(r, 12, 12);
+
+			auto tx = r.left() + 9;
+			if (!active && item.accountId != 0) {
+				p.setPen(Qt::NoPen);
+				p.setBrush(item.accent);
+				p.drawEllipse(tx, r.center().y() - 3, 6, 6);
+				tx += 10;
+			}
+			p.setPen(active ? Qt::white : st::windowFg->c);
+			const auto avail = std::max(0, r.right() - tx - 7);
+			p.drawText(
+				QRect(tx, r.top(), avail, r.height()),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsDateFont->elided(IsolateBidi(item.label), avail));
+		}
+		p.restore();
+
+		const auto maxS = maxScrollX();
+		if (maxS > 0) {
+			const auto bg = st::boxBg->c;
+			const auto bgTrans = QColor(bg.red(), bg.green(), bg.blue(), 0);
+			if (_scrollX > 2) {
+				QLinearGradient lg(0, 0, 26, 0);
+				lg.setColorAt(0.0, bg);
+				lg.setColorAt(0.6, bg);
+				lg.setColorAt(1.0, bgTrans);
+				p.fillRect(QRect(0, 0, 26, height() - st::lineWidth), lg);
+				p.setPen(QPen(_hoverLeft ? st::windowFg->c : st::windowSubTextFg->c, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = (height() - 1) / 2.0;
+				p.drawLine(QPointF(11.0, cy - 4.0), QPointF(7.0, cy));
+				p.drawLine(QPointF(7.0, cy), QPointF(11.0, cy + 4.0));
+			}
+			if (_scrollX < maxS - 2) {
+				QLinearGradient rg(width() - 26, 0, width(), 0);
+				rg.setColorAt(0.0, bgTrans);
+				rg.setColorAt(0.4, bg);
+				rg.setColorAt(1.0, bg);
+				p.fillRect(QRect(width() - 26, 0, 26, height() - st::lineWidth), rg);
+				p.setPen(QPen(_hoverRight ? st::windowFg->c : st::windowSubTextFg->c, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = (height() - 1) / 2.0;
+				const auto rx = width() - 11.0;
+				p.drawLine(QPointF(rx, cy - 4.0), QPointF(rx + 4.0, cy));
+				p.drawLine(QPointF(rx + 4.0, cy), QPointF(rx, cy + 4.0));
+			}
+		}
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+	void wheelEvent(QWheelEvent *e) override {
+		if (maxScrollX() <= 0) {
+			e->ignore();
+			return;
+		}
+		const auto delta = (e->angleDelta().x() != 0) ? e->angleDelta().x() : e->angleDelta().y();
+		if (delta == 0) {
+			e->ignore();
+			return;
+		}
+		setScrollX(_scrollX - (delta / 2));
+		e->accept();
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) return;
+		const auto maxS = maxScrollX();
+		if (maxS > 0 && _scrollX > 2 && e->pos().x() <= 22) {
+			setScrollX(_scrollX - std::max(80, width() / 2));
+			return;
+		}
+		if (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 22) {
+			setScrollX(_scrollX + std::max(80, width() / 2));
+			return;
+		}
+		_dragActive = true;
+		_dragMoved = false;
+		_dragStartX = e->pos().x();
+		_dragStartScrollX = _scrollX;
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_dragActive) {
+			const auto dx = e->pos().x() - _dragStartX;
+			if (std::abs(dx) >= 6) {
+				_dragMoved = true;
+				setCursor(Qt::ClosedHandCursor);
+			}
+			if (_dragMoved) {
+				setScrollX(_dragStartScrollX - dx);
+				return;
+			}
+		}
+		const auto maxS = maxScrollX();
+		const auto overL = (maxS > 0 && _scrollX > 2 && e->pos().x() <= 22);
+		const auto overR = (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 22);
+		auto found = -1;
+		if (!overL && !overR) {
+			const auto pt = e->pos() + QPoint(_scrollX, 0);
+			for (auto i = 0; i < int(_rects.size()); ++i) {
+				if (_rects[i].contains(pt)) {
+					found = i;
+					break;
+				}
+			}
+		}
+		if (_hovered != found || _hoverLeft != overL || _hoverRight != overR) {
+			_hovered = found;
+			_hoverLeft = overL;
+			_hoverRight = overR;
+			setCursor((found >= 0 || overL || overR) ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton || !_dragActive) return;
+		const auto moved = _dragMoved;
+		_dragActive = false;
+		_dragMoved = false;
+		if (moved) {
+			setCursor(style::cur_default);
+			update();
+			return;
+		}
+		const auto pt = e->pos() + QPoint(_scrollX, 0);
+		for (auto i = 0; i < int(_rects.size()); ++i) {
+			if (_rects[i].contains(pt)) {
+				const auto id = _items[i].accountId;
+				if (_selectedAccountId != id) {
+					_selectedAccountId = id;
+					update();
+					if (_onSelect) _onSelect(id);
+				}
+				return;
+			}
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hovered >= 0 || _hoverLeft || _hoverRight) {
+			_hovered = -1;
+			_hoverLeft = _hoverRight = false;
+			if (!_dragActive) setCursor(style::cur_default);
+			update();
+		}
+	}
+
+private:
+	[[nodiscard]] int maxScrollX() const {
+		return std::max(0, _contentWidth - width());
+	}
+
+	void setScrollX(int next) {
+		const auto clamped = std::clamp(next, 0, maxScrollX());
+		if (_scrollX != clamped) {
+			_scrollX = clamped;
+			update();
+		}
+	}
+
+	void layoutPills(int w) {
+		_rects.resize(_items.size());
+		auto x = 16;
+		const auto gap = 6;
+		const auto pillH = 24;
+		const auto y = 5;
+		for (auto i = 0; i < int(_items.size()); ++i) {
+			const auto extraDot = (_items[i].accountId != 0) ? 10 : 0;
+			const auto pw = std::min(st::dialogsDateFont->width(_items[i].label) + 18 + extraDot, 156);
+			_rects[i] = QRect(x, y, pw, pillH);
+			x += pw + gap;
+		}
+		_contentWidth = x + 16 - gap;
+		_scrollX = std::clamp(_scrollX, 0, std::max(0, _contentWidth - w));
+	}
+
+	std::vector<Item> _items;
+	std::vector<QRect> _rects;
+	Fn<void(uint64_t)> _onSelect;
+	uint64_t _selectedAccountId = 0;
+	int _contentWidth = 0;
+	int _scrollX = 0;
+	int _hovered = -1;
+	bool _dragActive = false;
+	bool _dragMoved = false;
+	int _dragStartX = 0;
+	int _dragStartScrollX = 0;
+	bool _hoverLeft = false;
+	bool _hoverRight = false;
+};
+
+// Compact horizontal toolbar for quick action pills (Ignored, Watchlist, Export CSV/JSON)
+class ActionPillRow final : public Ui::RpWidget {
+public:
+	struct Pill {
+		QString label;
+		QColor accent;
+		bool filled = false;
+		Fn<void()> onClick;
+	};
+
+	ActionPillRow(QWidget *parent, std::vector<Pill> pills)
+	: RpWidget(parent)
+	, _pills(std::move(pills)) {
+		setMouseTracking(true);
+		resize(width(), 34);
+	}
+
+	void setPills(std::vector<Pill> pills) {
+		_pills = std::move(pills);
+		_hovered = -1;
+		update();
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 34;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		_rects.resize(_pills.size());
+		p.setFont(st::dialogsDateFont);
+		auto x = 16;
+		const auto y = 5;
+		const auto h = 23;
+		const auto maxRight = width() - 16;
+		for (auto i = 0; i < int(_pills.size()); ++i) {
+			const auto &pill = _pills[i];
+			const auto w = st::dialogsDateFont->width(pill.label) + 16;
+			if (x + w > maxRight && i > 0) {
+				_rects[i] = QRect();
+				continue;
+			}
+			const auto r = QRect(x, y, std::min(w, std::max(0, maxRight - x)), h);
+			_rects[i] = r;
+			const auto hov = (i == _hovered);
+			p.setPen(pill.filled
+				? Qt::NoPen
+				: QPen(QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 80), 1.0));
+			p.setBrush((pill.filled || hov)
+				? pill.accent
+				: QColor(pill.accent.red(), pill.accent.green(), pill.accent.blue(), 26));
+			p.drawRoundedRect(r, 8, 8);
+			p.setPen((pill.filled || hov) ? Qt::white : pill.accent);
+			p.drawText(r, Qt::AlignCenter, st::dialogsDateFont->elided(pill.label, std::max(0, r.width() - 8)));
+			x += r.width() + 6;
+		}
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		auto found = -1;
+		for (auto i = 0; i < int(_rects.size()); ++i) {
+			if (_rects[i].contains(e->pos())) {
+				found = i;
+				break;
+			}
+		}
+		if (_hovered != found) {
+			_hovered = found;
+			setCursor(found >= 0 ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hovered >= 0) {
+			_hovered = -1;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) return;
+		for (auto i = 0; i < int(_rects.size()); ++i) {
+			if (_rects[i].contains(e->pos())) {
+				// Copy callback before invocation so setPills()/box close cannot UAF closure!
+				auto cb = _pills[i].onClick;
+				if (cb) cb();
+				return;
+			}
+		}
+	}
+
+private:
+	std::vector<Pill> _pills;
+	std::vector<QRect> _rects;
+	int _hovered = -1;
+};
+
+// Contact Insights Card: 3 KPI tiles + 24-hour Activity Bar Chart (O(1) paint)
+class ContactInsightsCard final : public Ui::RpWidget {
+public:
+	explicit ContactInsightsCard(QWidget *parent)
+	: RpWidget(parent) {
+		resize(width(), 156);
+	}
+
+	void setSummary(ContactInsightsSummary summary) {
+		_summary = summary;
+		_loaded = true;
+		update();
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 156;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		const auto card = rect().adjusted(16, 6, -16, -6);
+		p.setPen(QPen(st::windowBgOver->c, 1.0));
+		p.setBrush(st::windowBg);
+		p.drawRoundedRect(card, 12, 12);
+
+		// Header row
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		p.drawText(
+			QRect(card.left() + 12, card.top() + 8, card.width() - 24, 18),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			Tr(u"Contact Insights (24h Pattern)"_q, u"إحصاءات جهة الاتصال (نمط 24 ساعة)"_q));
+
+		// 3 KPI tiles
+		const auto kpiY = card.top() + 30;
+		const auto kpiGap = 6;
+		const auto kpiW = std::max(60, (card.width() - 24 - kpiGap * 2) / 3);
+		const auto kpiH = 38;
+
+		struct KpiTile {
+			QString label;
+			QString value;
+			QColor dot;
+		};
+		const auto avgStr = _summary.avgSessionSec > 0
+			? FormatDurationReadable(_summary.avgSessionSec)
+			: u"—"_q;
+		const auto peakStr = (_summary.peakHour >= 0)
+			? u"%1:00"_q.arg(_summary.peakHour, 2, 10, QChar('0'))
+			: u"—"_q;
+		const std::array<KpiTile, 3> tiles = {{
+			{
+				Tr(u"Online Today"_q, u"دخول اليوم"_q),
+				_loaded ? QString::number(_summary.onlineCountToday) : u"..."_q,
+				QColor(0x22, 0xC5, 0x5E),
+			},
+			{
+				Tr(u"Avg Session"_q, u"متوسط الجلسة"_q),
+				_loaded ? avgStr : u"..."_q,
+				QColor(0x3B, 0x82, 0xF6),
+			},
+			{
+				Tr(u"Peak Hour"_q, u"ساعة الذروة"_q),
+				_loaded ? peakStr : u"..."_q,
+				QColor(0x8B, 0x5C, 0xF6),
+			},
+		}};
+
+		for (auto i = 0; i < 3; ++i) {
+			const auto tx = card.left() + 12 + i * (kpiW + kpiGap);
+			const auto r = QRect(tx, kpiY, kpiW, kpiH);
+			p.setPen(QPen(st::windowBgOver->c, 1.0));
+			p.setBrush(st::boxBg);
+			p.drawRoundedRect(r, 8, 8);
+
+			p.setPen(Qt::NoPen);
+			p.setBrush(tiles[i].dot);
+			p.drawEllipse(tx + 8, kpiY + 8, 6, 6);
+
+			p.setFont(st::dialogsDateFont);
+			p.setPen(st::windowSubTextFg);
+			p.drawText(
+				QRect(tx + 18, kpiY + 3, std::max(0, kpiW - 22), 14),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsDateFont->elided(tiles[i].label, std::max(0, kpiW - 22)));
+
+			p.setFont(st::semiboldFont);
+			p.setPen(st::windowFg);
+			p.drawText(
+				QRect(tx + 8, kpiY + 18, std::max(0, kpiW - 14), 16),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::semiboldFont->elided(tiles[i].value, std::max(0, kpiW - 14)));
+		}
+
+		// 24-hour Activity Bar Chart
+		const auto chartLeft = card.left() + 12;
+		const auto chartRight = card.right() - 12;
+		const auto chartTop = kpiY + kpiH + 10;
+		const auto chartBottom = card.bottom() - 18;
+		const auto chartW = std::max(24, chartRight - chartLeft);
+		const auto chartH = std::max(14, chartBottom - chartTop);
+
+		p.fillRect(chartLeft, chartBottom, chartW, 1, st::windowBgOver);
+
+		auto maxCnt = 1;
+		for (const auto c : _summary.hourlyCounts) {
+			maxCnt = std::max(maxCnt, c);
+		}
+		const auto slotW = static_cast<double>(chartW) / 24.0;
+		const auto barW = std::max(3.0, slotW - 3.0);
+		for (auto h = 0; h < 24; ++h) {
+			const auto cnt = _summary.hourlyCounts[static_cast<std::size_t>(h)];
+			const auto bx = chartLeft + h * slotW + (slotW - barW) * 0.5;
+			const auto bh = (cnt > 0)
+				? std::max(4.0, (static_cast<double>(cnt) / static_cast<double>(maxCnt)) * chartH)
+				: 2.0;
+			const auto barRect = QRectF(bx, chartBottom - bh, barW, bh);
+			const auto isPeak = (cnt > 0 && h == _summary.peakHour);
+			const QColor col = (cnt <= 0)
+				? QColor(st::windowSubTextFg->c.red(), st::windowSubTextFg->c.green(), st::windowSubTextFg->c.blue(), 42)
+				: isPeak
+				? QColor(0x22, 0xC5, 0x5E)
+				: QColor(0x3B, 0x82, 0xF6, 200);
+			p.setPen(Qt::NoPen);
+			p.setBrush(col);
+			p.drawRoundedRect(barRect, 2.0, 2.0);
+		}
+
+		// Hour tick markers
+		p.setFont(st::dialogsDateFont);
+		p.setPen(st::windowSubTextFg);
+		const std::array<int, 5> ticks = { 0, 6, 12, 18, 23 };
+		for (const auto h : ticks) {
+			const auto tx = chartLeft + int(h * slotW);
+			const auto lbl = u"%1h"_q.arg(h, 2, 10, QChar('0'));
+			const auto w = st::dialogsDateFont->width(lbl);
+			const auto drawX = std::clamp(tx - w / 2, chartLeft, std::max(chartLeft, chartRight - w));
+			p.drawText(QRect(drawX, chartBottom + 2, w + 2, 14), Qt::AlignCenter, lbl);
+		}
+	}
+
+private:
+	ContactInsightsSummary _summary;
+	bool _loaded = false;
+};
+
+// Live Ring Preview Bar inside Unified Tools Settings (5 mini avatars colored dynamically)
+class LiveRingPreviewBar final : public Ui::RpWidget {
+public:
+	explicit LiveRingPreviewBar(QWidget *parent)
+	: RpWidget(parent) {
+		resize(width(), 96);
+	}
+
+	void setSettings(const UnifiedSettings::VisualAndHubSettings &vh) {
+		_vh = vh;
+		update();
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 96;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		const auto card = rect().adjusted(16, 6, -16, -6);
+		p.setPen(QPen(st::windowBgOver->c, 1.0));
+		p.setBrush(st::windowBg);
+		p.drawRoundedRect(card, 12, 12);
+
+		Ayu::AvatarRecencyRing::RingConfig cfg;
+		cfg.enabled = _vh.avatarRecencyRingEnabled;
+		cfg.showForHiddenStatus = _vh.avatarRecencyRingShowHidden;
+		cfg.smoothGradient = _vh.avatarRecencyRingSmoothGradient;
+		cfg.veryRecentMaxSec = static_cast<int64_t>(_vh.ringVeryRecentMin) * 60;
+		cfg.shortOfflineMaxSec = static_cast<int64_t>(_vh.ringShortOfflineMin) * 60;
+		cfg.mediumOfflineMaxSec = static_cast<int64_t>(_vh.ringMediumOfflineHours) * 3600;
+		cfg.veryLongOfflineSec = static_cast<int64_t>(_vh.ringVeryLongDays) * 86400;
+
+		const int64_t nowSec = 10'000'000;
+		struct Sample {
+			QString initial;
+			QString label;
+			bool online = false;
+			int64_t elapsedSec = 0;
+		};
+		const std::array<Sample, 5> samples = {{
+			{ u"O"_q, Tr(u"Online"_q, u"متصل"_q), true, 0 },
+			{
+				u"R"_q,
+				u"<%1"_q.arg(FormatThresholdMinutes(_vh.ringVeryRecentMin)),
+				false,
+				std::max<int64_t>(30, cfg.veryRecentMaxSec / 2),
+			},
+			{
+				u"S"_q,
+				u"<%1"_q.arg(FormatThresholdMinutes(_vh.ringShortOfflineMin)),
+				false,
+				cfg.veryRecentMaxSec + std::max<int64_t>(60, (cfg.shortOfflineMaxSec - cfg.veryRecentMaxSec) / 2),
+			},
+			{
+				u"M"_q,
+				u"<%1h"_q.arg(_vh.ringMediumOfflineHours),
+				false,
+				cfg.shortOfflineMaxSec + std::max<int64_t>(60, (cfg.mediumOfflineMaxSec - cfg.shortOfflineMaxSec) / 2),
+			},
+			{
+				u"L"_q,
+				u">%1d"_q.arg(_vh.ringVeryLongDays),
+				false,
+				cfg.veryLongOfflineSec + 86400,
+			},
+		}};
+
+		const auto slotW = card.width() / 5;
+		const auto avSize = 34;
+		for (auto i = 0; i < 5; ++i) {
+			const auto cx = card.left() + i * slotW + slotW / 2;
+			const auto avRect = QRectF(cx - avSize / 2.0, card.top() + 14.0, avSize, avSize);
+
+			Ayu::AvatarRecencyRing::RingInput in;
+			in.isUser = true;
+			in.isOnline = samples[i].online;
+			in.nowSec = nowSec;
+			in.wasOnlineSec = nowSec - samples[i].elapsedSec;
+			const auto state = Ayu::AvatarRecencyRing::ComputeRingState(in, cfg);
+
+			// Mini avatar circle
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::windowBgOver);
+			p.drawEllipse(avRect);
+			p.setFont(st::semiboldFont);
+			p.setPen(st::windowFg);
+			p.drawText(avRect, Qt::AlignCenter, samples[i].initial);
+
+			if (state.visible) {
+				const auto col = QColor::fromRgba(static_cast<QRgb>(state.argbColor));
+				p.setPen(QPen(col, 2.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				p.setBrush(Qt::NoBrush);
+				p.drawEllipse(avRect.adjusted(-2.5, -2.5, 2.5, 2.5));
+			}
+
+			p.setFont(st::dialogsDateFont);
+			p.setPen(state.visible ? st::windowFg->c : st::windowSubTextFg->c);
+			const auto lblRect = QRect(card.left() + i * slotW + 2, card.top() + 56, std::max(0, slotW - 4), 18);
+			p.drawText(
+				lblRect,
+				Qt::AlignCenter,
+				st::dialogsDateFont->elided(samples[i].label, std::max(0, slotW - 4)));
+		}
+	}
+
+private:
+	UnifiedSettings::VisualAndHubSettings _vh;
+};
 
 class TimelineEventRow final : public Ui::RpWidget {
 public:
@@ -235,8 +1001,10 @@ public:
 		const QString &accountName,
 		QColor accountColor,
 		bool isOnlineNow,
+		bool isWatchlisted,
 		bool multiAccount,
 		Fn<void()> onClick,
+		Fn<void()> onToggleWatchlist = nullptr,
 		Fn<void()> onIgnore = nullptr)
 	: RpWidget(parent)
 	, _accountId(static_cast<ID>(rec.accountId))
@@ -248,8 +1016,10 @@ public:
 	, _accountColor(accountColor)
 	, _eventColor(EventAccentColor(rec.type))
 	, _isOnlineNow(isOnlineNow)
+	, _isWatchlisted(isWatchlisted)
 	, _multiAccount(multiAccount)
 	, _onClick(std::move(onClick))
+	, _onToggleWatchlist(std::move(onToggleWatchlist))
 	, _onIgnore(std::move(onIgnore)) {
 		setCursor(style::cur_pointer);
 		setMouseTracking(true);
@@ -257,7 +1027,7 @@ public:
 	}
 
 protected:
-	int resizeGetHeight(int newWidth) override {
+	int resizeGetHeight(int) override {
 		return 62;
 	}
 
@@ -266,10 +1036,8 @@ protected:
 		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(rect(), _hovered ? st::windowBgOver : st::windowBg);
 
-		// Left accent bar
 		p.fillRect(0, 6, 3, height() - 12, _eventColor);
 
-		// Dynamically resolve PeerData* on paint (ZERO dangling pointer if session logs out!)
 		PeerData *livePeer = nullptr;
 		if (const auto s = Ayu::UnifiedHub::Manager::Instance().resolveSession(_accountId)) {
 			livePeer = s->data().userLoaded(_targetUid);
@@ -334,7 +1102,7 @@ protected:
 			const auto igLbl = Tr(u"Ignore"_q, u"تجاهل"_q);
 			p.setFont(st::dialogsDateFont);
 			const auto igW = st::dialogsDateFont->width(igLbl) + 12;
-			_ignoreRect = QRect(rightEdge - igW, 33, igW, 18);
+			_ignoreRect = QRect(descRight - igW, 33, igW, 18);
 			const auto red = QColor(0xEF, 0x44, 0x44);
 			p.setPen(Qt::NoPen);
 			p.setBrush(_hoverIgnore
@@ -343,9 +1111,26 @@ protected:
 			p.drawRoundedRect(_ignoreRect, 5, 5);
 			p.setPen(_hoverIgnore ? Qt::white : red);
 			p.drawText(_ignoreRect, Qt::AlignCenter, igLbl);
-			descRight = _ignoreRect.left() - 6;
+			descRight = _ignoreRect.left() - 5;
 		} else {
 			_ignoreRect = QRect();
+		}
+
+		if (_onToggleWatchlist) {
+			const auto starLbl = _isWatchlisted ? u"★"_q : u"☆"_q;
+			const auto starW = 22;
+			_watchRect = QRect(descRight - starW, 33, starW, 18);
+			const auto gold = QColor(0xF5, 0x9E, 0x0B);
+			p.setPen(Qt::NoPen);
+			p.setBrush((_isWatchlisted || _hoverWatch)
+				? QColor(gold.red(), gold.green(), gold.blue(), _hoverWatch ? 210 : 42)
+				: QColor(gold.red(), gold.green(), gold.blue(), _hovered ? 26 : 14));
+			p.drawRoundedRect(_watchRect, 5, 5);
+			p.setPen(_hoverWatch ? Qt::white : (_isWatchlisted ? gold : st::windowSubTextFg->c));
+			p.drawText(_watchRect, Qt::AlignCenter, starLbl);
+			descRight = _watchRect.left() - 6;
+		} else {
+			_watchRect = QRect();
 		}
 
 		p.setFont(st::dialogsTextFont);
@@ -368,12 +1153,23 @@ protected:
 
 	void mouseMoveEvent(QMouseEvent *e) override {
 		const auto overIg = _onIgnore && _ignoreRect.contains(e->pos());
-		if (_hoverIgnore != overIg) {
+		const auto overWatch = _onToggleWatchlist && _watchRect.contains(e->pos());
+		if (_hoverIgnore != overIg || _hoverWatch != overWatch) {
 			_hoverIgnore = overIg;
-			setToolTip(overIg
-				? Tr(u"Ignore this contact (stop tracking & hide from timeline)"_q,
-					 u"تجاهل جهة الاتصال هذه (إيقاف التتبع وإخفاء نشاطها)"_q)
-				: QString());
+			_hoverWatch = overWatch;
+			if (overIg) {
+				setToolTip(Tr(
+					u"Ignore this contact (stop tracking & hide from timeline)"_q,
+					u"تجاهل جهة الاتصال هذه (إيقاف التتبع وإخفاء نشاطها)"_q));
+			} else if (overWatch) {
+				setToolTip(_isWatchlisted
+					? Tr(u"In Watchlist (Live online/typing alerts ON) — click to remove"_q,
+						 u"في قائمة المراقبة (إشعارات الدخول والكتابة مفعّلة) — انقر للإزالة"_q)
+					: Tr(u"Add to Watchlist for instant live alerts"_q,
+						 u"إضافة إلى قائمة المراقبة لتلقي إشعار دخول فوري"_q));
+			} else {
+				setToolTip(QString());
+			}
 			update();
 		}
 	}
@@ -381,6 +1177,7 @@ protected:
 	void leaveEventHook(QEvent *) override {
 		_hovered = false;
 		_hoverIgnore = false;
+		_hoverWatch = false;
 		setToolTip(QString());
 		update();
 	}
@@ -391,6 +1188,10 @@ protected:
 		}
 		if (_onIgnore && _ignoreRect.contains(e->pos())) {
 			_onIgnore();
+			return;
+		}
+		if (_onToggleWatchlist && _watchRect.contains(e->pos())) {
+			_onToggleWatchlist();
 			return;
 		}
 		if (_onClick) {
@@ -409,11 +1210,15 @@ private:
 	QColor _accountColor;
 	QColor _eventColor;
 	bool _isOnlineNow = false;
+	bool _isWatchlisted = false;
 	bool _multiAccount = false;
 	bool _hovered = false;
 	bool _hoverIgnore = false;
+	bool _hoverWatch = false;
 	QRect _ignoreRect;
+	QRect _watchRect;
 	Fn<void()> _onClick;
+	Fn<void()> _onToggleWatchlist;
 	Fn<void()> _onIgnore;
 };
 
@@ -442,7 +1247,7 @@ public:
 	}
 
 protected:
-	int resizeGetHeight(int newWidth) override {
+	int resizeGetHeight(int) override {
 		return 56;
 	}
 
@@ -637,7 +1442,6 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 			const auto actCfg = UnifiedSettings::Store::Instance().activityLog();
 			const auto &excluded = actCfg.excludedUsers;
 
-			// ---- Section 1: Currently Ignored Contacts ----
 			wrap->add(
 				object_ptr<Ui::FlatLabel>(
 					wrap,
@@ -703,6 +1507,7 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 							scheduleRebuild();
 						},
 						[=] {
+							ContactsActivityTracker::Instance().flushNow();
 							ActivityLogStore::Instance().deleteEventsForUser(uid, [=] {
 								if (const auto c = weakCtrl.get()) {
 									c->showToast(Tr(
@@ -716,7 +1521,6 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 
 			wrap->add(object_ptr<Ui::BoxContentDivider>(wrap, 6));
 
-			// ---- Section 2: Pick Contacts Across All Accounts to Ignore ----
 			wrap->add(
 				object_ptr<Ui::FlatLabel>(
 					wrap,
@@ -725,7 +1529,6 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 					st::defaultSubsectionTitle),
 				QMargins(16, 10, 16, 6));
 
-			// Direct numeric ID option if user typed a numeric ID not yet ignored
 			auto okNum = false;
 			const auto typedUid = qRaw.toULongLong(&okNum);
 			if (okNum && typedUid >= 1000 && excluded.find(typedUid) == excluded.end()) {
@@ -870,65 +1673,253 @@ void ShowActivityTimelineBox(
 		box->setTitle(rpl::single(filterTargetUserId
 			? Tr(u"Contact Activity Timeline"_q, u"الخط الزمني لنشاط جهة الاتصال"_q)
 			: Tr(u"Unified Contacts Activity Timeline"_q, u"سجل نشاط جهات الاتصال الموحّد"_q)));
-		box->setWidth(st::boxWideWidth);
+		box->setWidth(520);
 
 		struct State {
 			ActivityQueryFilter filter;
 			std::vector<ContactActivityRecord> loaded;
 			bool hasMore = false;
-			int accountIdx = 0;
 			uint64 queryGen = 0;
 			bool controlsPending = false;
-			std::vector<uint64> accountIds;
+			bool multiAccount = false;
+			bool exportInProgress = false;
 		};
 		const auto st = std::make_shared<State>();
 		st->filter.targetUserId = filterTargetUserId;
-		st->accountIds.push_back(0);
-		if (Core::IsAppLaunched()) {
+
+		std::vector<AccountChipStrip::Item> accItems;
+		accItems.push_back(AccountChipStrip::Item{
+			.accountId = 0,
+			.label = Tr(u"All Accounts"_q, u"كل الحسابات"_q),
+			.accent = st::windowBgActive->c,
+		});
+		if (Core::IsAppLaunched() && Core::App().domain().started()) {
+			auto &hub = Ayu::UnifiedHub::Manager::Instance();
 			for (const auto &acc : Core::App().domain().orderedAccounts()) {
 				if (const auto s = acc->maybeSession()) {
-					st->accountIds.push_back(s->userId().bare);
+					const auto aid = s->userId().bare;
+					accItems.push_back(AccountChipStrip::Item{
+						.accountId = aid,
+						.label = hub.accountDisplayName(static_cast<ID>(aid)),
+						.accent = hub.accountAccentColor(static_cast<ID>(aid)),
+					});
 				}
 			}
 		}
-		const auto multiAccount = (st->accountIds.size() > 2);
+		st->multiAccount = (accItems.size() > 2);
 
-		const auto searchField = box->verticalLayout()->add(
+		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
+		const auto loadPageFn = std::make_shared<Fn<void(bool)>>();
+		const auto renderTimelineFn = std::make_shared<Fn<void()>>();
+		const auto updateActionsFn = std::make_shared<Fn<void()>>();
+		const auto weakLoadPage = std::weak_ptr<Fn<void(bool)>>(loadPageFn);
+		const auto weakRenderTimeline = std::weak_ptr<Fn<void()>>(renderTimelineFn);
+		const auto weakUpdateActions = std::weak_ptr<Fn<void()>>(updateActionsFn);
+		box->lifetime().add([loadPageFn, renderTimelineFn, updateActionsFn] {
+			*loadPageFn = nullptr;
+			*renderTimelineFn = nullptr;
+			*updateActionsFn = nullptr;
+		});
+
+		const auto runExport = [=](bool asJson) {
+			if (st->exportInProgress) return;
+			st->exportInProgress = true;
+			const auto filterSnapshot = st->filter;
+			crl::on_main([st, weakCtrl, filterTargetUserId, filterSnapshot, asJson] {
+				if (!Core::IsAppLaunched()) {
+					st->exportInProgress = false;
+					return;
+				}
+				const auto parent = Core::App().getFileDialogParent();
+				const auto dateStamp = QDate::currentDate().toString(u"yyyyMMdd"_q);
+				const auto defName = asJson
+					? u"ayu_activity_%1.json"_q.arg(dateStamp)
+					: u"ayu_activity_%1.csv"_q.arg(dateStamp);
+				const auto filterSpec = asJson
+					? u"JSON (*.json)"_q
+					: u"CSV (*.csv)"_q;
+				const auto filePath = QFileDialog::getSaveFileName(
+					parent,
+					asJson
+						? Tr(u"Export Activity Log as JSON"_q, u"تصدير سجل النشاط كملف JSON"_q)
+						: Tr(u"Export Activity Log as CSV"_q, u"تصدير سجل النشاط كملف CSV"_q),
+					defName,
+					filterSpec);
+				st->exportInProgress = false;
+				if (!Core::IsAppLaunched() || filePath.trimmed().isEmpty()) {
+					return;
+				}
+				ContactsActivityTracker::Instance().flushNow();
+				auto exportFilter = filterSnapshot;
+				if (filterTargetUserId == 0) {
+					exportFilter.excludedUsers = UnifiedSettings::Store::Instance().activityLog().excludedUsers;
+				} else {
+					exportFilter.excludedUsers.clear();
+				}
+				ActivityLogStore::Instance().exportFilteredEvents(
+					std::move(exportFilter),
+					filePath,
+					asJson,
+					[weakCtrl, filePath](ExportResult res) {
+						if (const auto c = weakCtrl.get()) {
+							if (res.ok) {
+								c->showToast(Tr(
+									u"Exported %1 event(s) to %2"_q,
+									u"تم تصدير %1 حدثاً بنجاح إلى %2"_q)
+										.arg(res.exportedRows)
+										.arg(filePath));
+							} else {
+								c->showToast(Tr(
+									u"Export failed: %1"_q,
+									u"فشل التصدير: %1"_q).arg(res.error));
+							}
+						}
+					});
+			});
+		};
+
+		// Pinned Top Chrome: Search + Segmented Category Tabs + Scrollable Account Strip + Action Strip
+		auto pinnedTop = object_ptr<Ui::VerticalLayout>(box);
+		const auto searchField = pinnedTop->add(
 			object_ptr<Ui::InputField>(
-				box,
+				pinnedTop,
 				st::defaultInputField,
 				rpl::single(Tr(
 					u"Search by group, @username, or ID..."_q,
 					u"بحث باسم المجموعة أو المعرّف أو ID..."_q)),
 				QString()),
-			QMargins(16, 6, 16, 6));
+			QMargins(16, 6, 16, 4));
+		const auto weakSearch = QPointer<Ui::InputField>(searchField);
 
-		const auto controlsWrap = box->verticalLayout()->add(
-			object_ptr<Ui::VerticalLayout>(box));
+		pinnedTop->add(object_ptr<SegmentedTabBar>(
+			pinnedTop,
+			std::vector<QString>{
+				Tr(u"All"_q, u"الكل"_q),
+				Tr(u"Online"_q, u"أونلاين"_q),
+				Tr(u"Typing"_q, u"كتابة"_q),
+				Tr(u"Profile"_q, u"بروفايل"_q),
+				Tr(u"Groups"_q, u"مجموعات"_q),
+			},
+			[=](int idx) {
+				st->filter.category = static_cast<FilterCategory>(std::clamp(idx, 0, 4));
+				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+			}));
+
+		if (st->multiAccount) {
+			pinnedTop->add(object_ptr<AccountChipStrip>(
+				pinnedTop,
+				std::move(accItems),
+				[=](uint64_t accId) {
+					st->filter.accountId = accId;
+					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+				}));
+		}
+
+		const auto actionRow = pinnedTop->add(object_ptr<ActionPillRow>(
+			pinnedTop,
+			std::vector<ActionPillRow::Pill>{}));
+		const auto weakActionRow = QPointer<ActionPillRow>(actionRow);
+
+		box->setPinnedToTopContent(std::move(pinnedTop));
+
+		// Contact Insights Card at top of scroll area when viewing a specific contact
+		QPointer<ContactInsightsCard> weakInsights;
+		const auto refreshInsights = [=] {
+			if (!filterTargetUserId || !weakInsights) return;
+			ActivityLogStore::Instance().queryContactInsights(
+				filterTargetUserId,
+				[weakBox, weakInsights](ContactInsightsSummary summary) {
+					if (!weakBox || !weakInsights) return;
+					weakInsights->setSummary(summary);
+				});
+		};
+		if (filterTargetUserId > 0) {
+			const auto card = box->verticalLayout()->add(
+				object_ptr<ContactInsightsCard>(box));
+			weakInsights = QPointer<ContactInsightsCard>(card);
+			refreshInsights();
+		}
+
 		const auto timelineWrap = box->verticalLayout()->add(
 			object_ptr<Ui::VerticalLayout>(box));
 
-		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
-		const auto loadPageFn = std::make_shared<Fn<void(bool)>>();
-		const auto renderTimelineFn = std::make_shared<Fn<void()>>();
-		const auto renderControlsFn = std::make_shared<Fn<void()>>();
-		const auto weakLoadPage = std::weak_ptr<Fn<void(bool)>>(loadPageFn);
-		const auto weakRenderTimeline = std::weak_ptr<Fn<void()>>(renderTimelineFn);
-		const auto weakRenderControls = std::weak_ptr<Fn<void()>>(renderControlsFn);
-		box->lifetime().add([loadPageFn, renderTimelineFn, renderControlsFn] {
-			*loadPageFn = nullptr;
-			*renderTimelineFn = nullptr;
-			*renderControlsFn = nullptr;
-		});
+		*updateActionsFn = [=] {
+			if (!weakBox || !weakActionRow) return;
+			const auto actCfg = UnifiedSettings::Store::Instance().activityLog();
+			std::vector<ActionPillRow::Pill> pills;
+			if (filterTargetUserId > 0) {
+				const auto isWatched = (actCfg.watchlistUsers.find(filterTargetUserId) != actCfg.watchlistUsers.end());
+				pills.push_back(ActionPillRow::Pill{
+					.label = isWatched
+						? Tr(u"★ Watchlisted"_q, u"★ مُراقب"_q)
+						: Tr(u"☆ Watchlist"_q, u"☆ مراقبة فورية"_q),
+					.accent = QColor(0xF5, 0x9E, 0x0B),
+					.filled = isWatched,
+					.onClick = [=] {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						if (isWatched) {
+							s.watchlistUsers.erase(filterTargetUserId);
+						} else {
+							s.watchlistUsers.insert(filterTargetUserId);
+						}
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+						if (const auto c = weakCtrl.get()) {
+							c->showToast(isWatched
+								? Tr(u"Removed from Watchlist"_q, u"تمت الإزالة من قائمة المراقبة"_q)
+								: Tr(u"Added to Watchlist — Live alerts enabled"_q, u"تمت الإضافة للمراقبة — إشعارات الدخول مفعّلة"_q));
+						}
+					},
+				});
 
-		const auto scheduleRenderControls = [=] {
-			if (st->controlsPending) return;
-			st->controlsPending = true;
-			crl::on_main([=] {
-				if (!weakBox) return;
-				st->controlsPending = false;
-				if (const auto f = weakRenderControls.lock(); f && *f) (*f)();
+				const auto isIgnored = (actCfg.excludedUsers.find(filterTargetUserId) != actCfg.excludedUsers.end());
+				pills.push_back(ActionPillRow::Pill{
+					.label = isIgnored
+						? Tr(u"Unignore"_q, u"إلغاء التجاهل"_q)
+						: Tr(u"Ignore"_q, u"تجاهل"_q),
+					.accent = isIgnored ? QColor(0x22, 0xC5, 0x5E) : QColor(0xEF, 0x44, 0x44),
+					.filled = isIgnored,
+					.onClick = [=] {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						if (isIgnored) {
+							s.excludedUsers.erase(filterTargetUserId);
+						} else {
+							s.excludedUsers.insert(filterTargetUserId);
+						}
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+						if (const auto c = weakCtrl.get()) {
+							c->showToast(isIgnored
+								? Tr(u"Resumed tracking this contact"_q, u"تم استئناف تتبع جهة الاتصال"_q)
+								: Tr(u"Ignored contact — hidden from Activity Timeline"_q, u"تم تجاهل جهة الاتصال وإخفاء نشاطها"_q));
+						}
+					},
+				});
+			} else {
+				const auto ignoredCnt = int(actCfg.excludedUsers.size());
+				pills.push_back(ActionPillRow::Pill{
+					.label = Tr(u"Ignored (%1)"_q, u"المُتجاهلون (%1)"_q).arg(ignoredCnt),
+					.accent = QColor(0xEF, 0x44, 0x44),
+					.filled = false,
+					.onClick = [=] {
+						if (const auto c = weakCtrl.get()) {
+							ShowIgnoredContactsBox(c);
+						}
+					},
+				});
+			}
+
+			pills.push_back(ActionPillRow::Pill{
+				.label = Tr(u"Export CSV"_q, u"تصدير CSV"_q),
+				.accent = QColor(0x3B, 0x82, 0xF6),
+				.filled = false,
+				.onClick = [=] { runExport(false); },
 			});
+			pills.push_back(ActionPillRow::Pill{
+				.label = Tr(u"Export JSON"_q, u"تصدير JSON"_q),
+				.accent = QColor(0x8B, 0x5C, 0xF6),
+				.filled = false,
+				.onClick = [=] { runExport(true); },
+			});
+			weakActionRow->setPills(std::move(pills));
 		};
 
 		*renderTimelineFn = [=] {
@@ -936,14 +1927,15 @@ void ShowActivityTimelineBox(
 			timelineWrap->clear();
 			const auto nowSec = base::unixtime::now();
 			auto &hub = Ayu::UnifiedHub::Manager::Instance();
+			const auto actCfg = UnifiedSettings::Store::Instance().activityLog();
 
 			if (st->loaded.empty()) {
 				timelineWrap->add(
 					object_ptr<Ui::FlatLabel>(
 						timelineWrap,
 						Tr(
-							u"No activity events recorded yet. Events (Online/Offline, Typing, Name/Photo changes, Shared Group messages) are logged passively in real time across all accounts."_q,
-							u"لا توجد أحداث مسجّلة بعد. يتم رصد الأحداث (أونلاين/أوفلاين، الكتابة، تغييرات الاسم/الصورة، ورسائل المجموعات المشتركة) لحظياً وبشكل سلبي عبر جميع الحسابات."_q),
+							u"No activity events recorded for this filter yet. Events (Online/Offline, Typing, Name/Photo changes, Shared Group messages) are logged passively in real time across all accounts."_q,
+							u"لا توجد أحداث مسجّلة لهذا الفلتر بعد. يتم رصد الأحداث (أونلاين/أوفلاين، الكتابة، تغييرات الاسم/الصورة، ورسائل المجموعات المشتركة) لحظياً وبشكل سلبي عبر جميع الحسابات."_q),
 						st::boxLabel),
 					QMargins(16, 14, 16, 14));
 				timelineWrap->resizeToWidth(box->width());
@@ -977,6 +1969,29 @@ void ShowActivityTimelineBox(
 
 				const auto targetUidCopy = rec.targetUserId;
 				const auto dispNameShort = user ? user->name() : u"User #%1"_q.arg(rec.targetUserId);
+				const auto isWatched = (actCfg.watchlistUsers.find(targetUidCopy) != actCfg.watchlistUsers.end());
+
+				Fn<void()> onWatchCb;
+				if (targetUidCopy > 0) {
+					onWatchCb = [=] {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						const auto nowIn = (s.watchlistUsers.find(targetUidCopy) == s.watchlistUsers.end());
+						if (nowIn) {
+							s.watchlistUsers.insert(targetUidCopy);
+						} else {
+							s.watchlistUsers.erase(targetUidCopy);
+						}
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+						if (const auto c = weakCtrl.get()) {
+							c->showToast(nowIn
+								? Tr(u"★ Added %1 to Watchlist (Live alerts ON)"_q,
+									 u"★ تمت إضافة %1 للمراقبة الفورية"_q).arg(IsolateBidi(dispNameShort))
+								: Tr(u"Removed %1 from Watchlist"_q,
+									 u"تمت إزالة %1 من المراقبة الفورية"_q).arg(IsolateBidi(dispNameShort)));
+						}
+					};
+				}
+
 				Fn<void()> onIgnoreCb;
 				if (filterTargetUserId == 0 && targetUidCopy > 0) {
 					onIgnoreCb = [=] {
@@ -986,11 +2001,12 @@ void ShowActivityTimelineBox(
 						if (const auto c = weakCtrl.get()) {
 							c->showToast(Tr(
 								u"Ignored %1 — hidden from Activity Timeline"_q,
-								u"تم تجاهل %1 وإخفاؤه من سجل النشاط"_q).arg(dispNameShort));
+								u"تم تجاهل %1 وإخفاؤه من سجل النشاط"_q).arg(IsolateBidi(dispNameShort)));
 						}
 					};
 				}
 
+				const auto recCopy = rec;
 				timelineWrap->add(object_ptr<TimelineEventRow>(
 					timelineWrap,
 					rec,
@@ -998,13 +2014,17 @@ void ShowActivityTimelineBox(
 					accName,
 					accColor,
 					onlineNow,
-					multiAccount,
+					isWatched,
+					st->multiAccount,
 					[=] {
+						const auto c = weakCtrl.get();
+						const auto win = c ? &c->window() : nullptr;
 						if (weakBox) weakBox->closeBox();
-						if (const auto c = weakCtrl.get()) {
-							NavigateToEvent(c, rec);
+						if (win) {
+							NavigateToEvent(win, recCopy);
 						}
 					},
+					std::move(onWatchCb),
 					std::move(onIgnoreCb)));
 			}
 
@@ -1031,7 +2051,6 @@ void ShowActivityTimelineBox(
 			if (reset) {
 				st->loaded.clear();
 			}
-			// Always hide ignored contacts from the unified timeline
 			if (filterTargetUserId == 0) {
 				st->filter.excludedUsers = UnifiedSettings::Store::Instance().activityLog().excludedUsers;
 			} else {
@@ -1045,7 +2064,7 @@ void ShowActivityTimelineBox(
 				kPageSize,
 				[=](std::vector<ContactActivityRecord> page) {
 					if (!weakBox || st->queryGen != gen) {
-						return; // Drop stale query response!
+						return;
 					}
 					st->hasMore = (int(page.size()) == kPageSize);
 					for (auto &r : page) {
@@ -1055,100 +2074,23 @@ void ShowActivityTimelineBox(
 				});
 		};
 
-		*renderControlsFn = [=] {
-			if (!weakBox) return;
-			controlsWrap->clear();
-			const auto catLabel = [&] {
-				switch (st->filter.category) {
-				case FilterCategory::OnlineOffline: return Tr(u"Online / Offline"_q, u"أونلاين / أوفلاين"_q);
-				case FilterCategory::Typing: return Tr(u"Typing"_q, u"الكتابة"_q);
-				case FilterCategory::Profile: return Tr(u"Profile Changes"_q, u"تغييرات الملف الشخصي"_q);
-				case FilterCategory::Groups: return Tr(u"Group Activity"_q, u"نشاط المجموعات"_q);
-				case FilterCategory::All:
-				default: return Tr(u"All Events"_q, u"كل الأحداث"_q);
-				}
-			}();
-			const auto catBtn = Settings::AddButtonWithIcon(
-				controlsWrap,
-				rpl::single(Tr(u"Filter Type: %1"_q, u"نوع الحدث: %1"_q).arg(catLabel)),
-				st::settingsButton,
-				{ &st::menuIconStats });
-			catBtn->setClickedCallback([=] {
-				st->filter.category = static_cast<FilterCategory>((int(st->filter.category) + 1) % 5);
-				scheduleRenderControls();
-				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
-			});
-
-			if (multiAccount) {
-				const auto accId = st->accountIds[st->accountIdx];
-				const auto accText = (accId == 0)
-					? Tr(u"All Logged-In Accounts"_q, u"جميع الحسابات المسجّلة"_q)
-					: Ayu::UnifiedHub::Manager::Instance().accountDisplayName(static_cast<ID>(accId));
-				const auto accBtn = Settings::AddButtonWithIcon(
-					controlsWrap,
-					rpl::single(Tr(u"Account: %1"_q, u"الحساب: %1"_q).arg(accText)),
-					st::settingsButton,
-					{ &st::menuIconProfile });
-				accBtn->setClickedCallback([=] {
-					st->accountIdx = (st->accountIdx + 1) % int(st->accountIds.size());
-					st->filter.accountId = st->accountIds[st->accountIdx];
-					scheduleRenderControls();
+		UnifiedSettings::Store::Instance().changes(
+		) | rpl::on_next([=] {
+			if (!st->controlsPending) {
+				st->controlsPending = true;
+				crl::on_main([=] {
+					if (!weakBox) return;
+					st->controlsPending = false;
+					if (const auto u = weakUpdateActions.lock(); u && *u) (*u)();
 					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
 				});
 			}
-
-			const auto actCfg = UnifiedSettings::Store::Instance().activityLog();
-			if (filterTargetUserId > 0) {
-				const auto isIgnored = (actCfg.excludedUsers.find(filterTargetUserId)
-					!= actCfg.excludedUsers.end());
-				const auto toggleSelfBtn = Settings::AddButtonWithIcon(
-					controlsWrap,
-					rpl::single(isIgnored
-						? Tr(u"Ignored — Tap to Resume Tracking"_q, u"مُتجاهل — انقر لاستئناف التتبع"_q)
-						: Tr(u"Ignore This Contact in Timeline"_q, u"تجاهل جهة الاتصال هذه في السجل"_q)),
-					st::settingsButton,
-					{ isIgnored ? &st::menuIconRestore : &st::menuIconBlock });
-				toggleSelfBtn->setClickedCallback([=] {
-					auto s = UnifiedSettings::Store::Instance().activityLog();
-					if (isIgnored) {
-						s.excludedUsers.erase(filterTargetUserId);
-					} else {
-						s.excludedUsers.insert(filterTargetUserId);
-					}
-					UnifiedSettings::Store::Instance().setActivityLog(s);
-					if (const auto c = weakCtrl.get()) {
-						c->showToast(isIgnored
-							? Tr(u"Resumed tracking this contact"_q, u"تم استئناف تتبع جهة الاتصال"_q)
-							: Tr(u"Ignored contact — hidden from Activity Timeline"_q, u"تم تجاهل جهة الاتصال وإخفاء نشاطها"_q));
-					}
-					scheduleRenderControls();
-				});
-			} else {
-				const auto ignoredCnt = int(actCfg.excludedUsers.size());
-				const auto igBtn = Settings::AddButtonWithIcon(
-					controlsWrap,
-					rpl::single(Tr(u"Ignored Contacts (%1)"_q, u"جهات الاتصال المُتجاهلة (%1)"_q).arg(ignoredCnt)),
-					st::settingsButton,
-					{ &st::menuIconBlock });
-				igBtn->setClickedCallback([=] {
-					if (const auto c = weakCtrl.get()) {
-						ShowIgnoredContactsBox(c);
-					}
-				});
-			}
-			controlsWrap->add(object_ptr<Ui::BoxContentDivider>(controlsWrap, 6));
-			controlsWrap->resizeToWidth(box->width());
-		};
-
-		UnifiedSettings::Store::Instance().changes(
-		) | rpl::on_next([=] {
-			scheduleRenderControls();
-			if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
 		}, box->lifetime());
 
 		searchField->submits(
 		) | rpl::on_next([=] {
-			st->filter.searchText = searchField->getLastText().trimmed();
+			if (!weakSearch) return;
+			st->filter.searchText = weakSearch->getLastText().trimmed();
 			if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
 		}, box->lifetime());
 
@@ -1157,9 +2099,10 @@ void ShowActivityTimelineBox(
 			if (st->loaded.size() <= kPageSize) {
 				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
 			}
+			refreshInsights();
 		}, box->lifetime());
 
-		(*renderControlsFn)();
+		(*updateActionsFn)();
 		(*loadPageFn)(true);
 
 		box->addLeftButton(
@@ -1174,6 +2117,7 @@ void ShowActivityTimelineBox(
 			[=] {
 				ContactsActivityTracker::Instance().flushNow();
 				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+				refreshInsights();
 			});
 		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 	}));
@@ -1181,207 +2125,600 @@ void ShowActivityTimelineBox(
 
 void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller) {
 	const auto weakCtrl = base::make_weak(controller);
+	const auto activeAccountId = controller->session().userId().bare;
+
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
 		box->setTitle(rpl::single(Tr(
-			u"Unified Intelligence & Activity Settings"_q,
-			u"إعدادات الحماية والبحث وسجل النشاط"_q)));
-		box->setWidth(st::boxWideWidth);
+			u"Unified Suite Control Center"_q,
+			u"مركز تحكم حزمة Unified Suite"_q)));
+		box->setWidth(500);
 
-		const auto v = box->verticalLayout();
-		auto intel = UnifiedSettings::Store::Instance().intelligence();
-		auto act = UnifiedSettings::Store::Instance().activityLog();
-		auto vh = UnifiedSettings::Store::Instance().visualAndHub();
+		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
+		const auto activeTab = std::make_shared<int>(0);
+		const auto rebuildPending = std::make_shared<bool>(false);
+		const auto rebuildFn = std::make_shared<Fn<void()>>();
+		const auto weakRebuild = std::weak_ptr<Fn<void()>>(rebuildFn);
+		box->lifetime().add([rebuildFn] { *rebuildFn = nullptr; });
 
-		const auto addToggle = [=](
-				const QString &label,
-				bool initial,
-				const style::icon *icon,
-				Fn<void(bool)> onToggle) {
-			const auto btn = Settings::AddButtonWithIcon(
-				v,
-				rpl::single(label),
-				st::settingsButton,
-				{ icon });
-			btn->toggleOn(rpl::single(initial));
-			btn->toggledChanges(
-			) | rpl::on_next(std::move(onToggle), btn->lifetime());
+		const auto scheduleRebuild = [=] {
+			if (!weakBox || *rebuildPending) return;
+			*rebuildPending = true;
+			crl::on_main([=] {
+				if (!weakBox) return;
+				*rebuildPending = false;
+				if (const auto fn = weakRebuild.lock(); fn && *fn) (*fn)();
+			});
 		};
 
-		v->add(
-			object_ptr<Ui::FlatLabel>(
-				v,
-				Tr(u"Unified Hub & Avatar Activity Ring"_q, u"حلقة نشاط الصور ومبدّل حسابات Unified Hub"_q),
-				st::defaultSubsectionTitle),
-			QMargins(16, 10, 16, 4));
+		// Live reactive ignored contacts counter (Quick Win #1)
+		const auto ignoredCountVar = box->lifetime().make_state<rpl::variable<int>>(
+			int(UnifiedSettings::Store::Instance().activityLog().excludedUsers.size()));
+		UnifiedSettings::Store::Instance().changes(
+		) | rpl::on_next([=] {
+			*ignoredCountVar = int(UnifiedSettings::Store::Instance().activityLog().excludedUsers.size());
+		}, box->lifetime());
 
-		addToggle(
-			Tr(u"Avatar Activity & Offline Ring"_q, u"حلقة حالة النشاط والأوفلاين حول الصور"_q),
-			vh.avatarRecencyRingEnabled,
-			&st::menuIconPalette,
-			[=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().visualAndHub();
-				s.avatarRecencyRingEnabled = on;
-				UnifiedSettings::Store::Instance().setVisualAndHub(s);
-			});
-		addToggle(
-			Tr(u"Smooth Recency Color Gradient"_q, u"تدرّج لوني سلس حسب مدة الأوفلاين"_q),
-			vh.avatarRecencyRingSmoothGradient,
-			&st::menuIconCustomize,
-			[=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().visualAndHub();
-				s.avatarRecencyRingSmoothGradient = on;
-				UnifiedSettings::Store::Instance().setVisualAndHub(s);
-			});
-		addToggle(
-			Tr(u"Show Muted Ring for Hidden Status"_q, u"إظهار حلقة رمادية خافتة للظهور المخفي"_q),
-			vh.avatarRecencyRingShowHidden,
-			&st::menuIconStealth,
-			[=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().visualAndHub();
-				s.avatarRecencyRingShowHidden = on;
-				UnifiedSettings::Store::Instance().setVisualAndHub(s);
-			});
-		addToggle(
-			Tr(u"In-Chat Account Switcher (Unified Hub)"_q, u"مبدّل الحساب الفوري داخل محادثات Unified Hub"_q),
-			vh.unifiedInChatAccountSwitcherEnabled,
-			&st::menuIconProfile,
-			[=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().visualAndHub();
-				s.unifiedInChatAccountSwitcherEnabled = on;
-				UnifiedSettings::Store::Instance().setVisualAndHub(s);
-			});
-		addToggle(
-			Tr(u"Sort Unified Hub Chats Newest First"_q, u"ترتيب محادثات Unified Hub من الأحدث للأقدم"_q),
-			vh.unifiedHubSortNewestFirst,
-			&st::menuIconSchedule,
-			[=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().visualAndHub();
-				s.unifiedHubSortNewestFirst = on;
-				UnifiedSettings::Store::Instance().setVisualAndHub(s);
-			});
+		// Pinned 4-Tab Bar: Unified Hub & Ring | Protection | Search | Activity Log
+		auto pinnedTop = object_ptr<Ui::VerticalLayout>(box);
+		pinnedTop->add(object_ptr<SegmentedTabBar>(
+			pinnedTop,
+			std::vector<QString>{
+				Tr(u"Hub & Ring"_q, u"الـ Hub والحلقة"_q),
+				Tr(u"Protection"_q, u"الحماية"_q),
+				Tr(u"Search"_q, u"البحث"_q),
+				Tr(u"Activity Log"_q, u"سجل النشاط"_q),
+			},
+			[=](int idx) {
+				*activeTab = idx;
+				scheduleRebuild();
+			}));
+		box->setPinnedToTopContent(std::move(pinnedTop));
 
-		v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
-		v->add(
-			object_ptr<Ui::FlatLabel>(
-				v,
-				Tr(u"Search+ & Intelligence Tools"_q, u"أدوات البحث المتقدم والاستخبارات"_q),
-				st::defaultSubsectionTitle),
-			QMargins(16, 10, 16, 4));
+		const auto body = box->verticalLayout()->add(
+			object_ptr<Ui::VerticalLayout>(box));
+		const auto weakBody = QPointer<Ui::VerticalLayout>(body);
 
-		addToggle(Tr(u"Search+ (Multi-Query & ID Lookup)"_q, u"البحث المتقدم والبحث بالمعرّف"_q),
-			intel.searchPlusEnabled, &st::menuIconSearch, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().intelligence();
-				s.searchPlusEnabled = on;
-				UnifiedSettings::Store::Instance().setIntelligence(s);
-			});
-		addToggle(Tr(u"Real-Time Online Members Filter"_q, u"فلتر الأونلاين اللحظي"_q),
-			intel.onlineFilterEnabled, &st::menuIconGroups, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().intelligence();
-				s.onlineFilterEnabled = on;
-				UnifiedSettings::Store::Instance().setIntelligence(s);
-			});
-		addToggle(Tr(u"Channel Inspector (Invite Cards)"_q, u"محقّق القنوات وروابط الدعوة"_q),
-			intel.channelInspectorEnabled, &st::menuIconStats, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().intelligence();
-				s.channelInspectorEnabled = on;
-				UnifiedSettings::Store::Instance().setIntelligence(s);
-			});
-		addToggle(Tr(u"Contact Self Name (Tap Profile)"_q, u"الاسم الحقيقي لجهات الاتصال"_q),
-			intel.contactSelfNameEnabled, &st::menuIconInfo, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().intelligence();
-				s.contactSelfNameEnabled = on;
-				UnifiedSettings::Store::Instance().setIntelligence(s);
-			});
-		addToggle(Tr(u"Round Video Client Badge"_q, u"شارة جهاز الفيديوهات الدائرية"_q),
-			intel.roundVideoClientDetectorEnabled, &st::menuIconStoriesPosted, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().intelligence();
-				s.roundVideoClientDetectorEnabled = on;
-				UnifiedSettings::Store::Instance().setIntelligence(s);
-			});
+		*rebuildFn = [=] {
+			if (!weakBox || !weakBody) return;
+			const auto v = weakBody.data();
+			v->clear();
 
-		v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
-		v->add(
-			object_ptr<Ui::FlatLabel>(
-				v,
-				Tr(u"Unified Contacts Activity Log"_q, u"سجل نشاط جهات الاتصال الموحّد"_q),
-				st::defaultSubsectionTitle),
-			QMargins(16, 10, 16, 4));
+			const auto addToggle = [=](
+					const QString &label,
+					bool initial,
+					const style::icon *icon,
+					Fn<void(bool)> onToggle) {
+				const auto btn = Settings::AddButtonWithIcon(
+					v,
+					rpl::single(label),
+					st::settingsButton,
+					{ icon });
+				btn->toggleOn(rpl::single(initial));
+				btn->toggledChanges(
+				) | rpl::on_next(std::move(onToggle), btn->lifetime());
+			};
 
-		addToggle(Tr(u"Passive Multi-Account Activity Log"_q, u"سجل النشاط السلبي متعدد الحسابات"_q),
-			act.enabled, &st::menuIconSchedule, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().activityLog();
-				s.enabled = on;
-				UnifiedSettings::Store::Instance().setActivityLog(s);
-			});
-		addToggle(Tr(u"Online / Offline & Duration"_q, u"الاتصال/المغادرة ومدة الأونلاين"_q),
-			act.trackOnlineOffline, &st::menuIconStats, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().activityLog();
-				s.trackOnlineOffline = on;
-				UnifiedSettings::Store::Instance().setActivityLog(s);
-			});
-		addToggle(Tr(u"Typing / Recording Activity"_q, u"رصد الكتابة والتسجيل"_q),
-			act.trackTyping, &st::menuIconEdit, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().activityLog();
-				s.trackTyping = on;
-				UnifiedSettings::Store::Instance().setActivityLog(s);
-			});
-		addToggle(Tr(u"Profile Changes (Name / Photo)"_q, u"تغييرات الاسم والمعرّف والصورة"_q),
-			act.trackProfileChanges, &st::menuIconProfile, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().activityLog();
-				s.trackProfileChanges = on;
-				UnifiedSettings::Store::Instance().setActivityLog(s);
-			});
-		addToggle(Tr(u"Shared Group Activity"_q, u"نشاط المجموعات المشتركة"_q),
-			act.trackGroupActivity, &st::menuIconGroups, [=](bool on) {
-				auto s = UnifiedSettings::Store::Instance().activityLog();
-				s.trackGroupActivity = on;
-				UnifiedSettings::Store::Instance().setActivityLog(s);
-			});
+			// =================================================================
+			// TAB 0: UNIFIED HUB & AVATAR ACTIVITY RING (with Live Preview!)
+			// =================================================================
+			if (*activeTab == 0) {
+				const auto vh = UnifiedSettings::Store::Instance().visualAndHub();
 
-		v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
-		const auto ignoredBtn = Settings::AddButtonWithIcon(
-			v,
-			rpl::single(Tr(u"Manage Ignored Contacts (%1)"_q, u"إدارة جهات الاتصال المُتجاهلة (%1)"_q)
-				.arg(int(act.excludedUsers.size()))),
-			st::settingsButton,
-			{ &st::menuIconBlock });
-		ignoredBtn->setClickedCallback([=] {
-			if (const auto c = weakCtrl.get()) {
-				ShowIgnoredContactsBox(c);
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Live Avatar Activity Ring Preview"_q, u"معاينة حية لألوان حلقة النشاط"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				const auto previewBar = v->add(object_ptr<LiveRingPreviewBar>(v));
+				previewBar->setSettings(vh);
+				const auto weakPreview = QPointer<LiveRingPreviewBar>(previewBar);
+				UnifiedSettings::Store::Instance().changes(
+				) | rpl::on_next([weakPreview] {
+					if (weakPreview) {
+						weakPreview->setSettings(UnifiedSettings::Store::Instance().visualAndHub());
+					}
+				}, previewBar->lifetime());
+
+				addToggle(
+					Tr(u"Avatar Activity & Offline Ring"_q, u"حلقة حالة النشاط والأوفلاين حول الصور"_q),
+					vh.avatarRecencyRingEnabled,
+					&st::menuIconPalette,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().visualAndHub();
+						s.avatarRecencyRingEnabled = on;
+						UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					});
+				addToggle(
+					Tr(u"Smooth Recency Color Gradient"_q, u"تدرّج لوني سلس حسب مدة الأوفلاين"_q),
+					vh.avatarRecencyRingSmoothGradient,
+					&st::menuIconCustomize,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().visualAndHub();
+						s.avatarRecencyRingSmoothGradient = on;
+						UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					});
+				addToggle(
+					Tr(u"Show Muted Ring for Hidden Status"_q, u"إظهار حلقة رمادية خافتة للظهور المخفي"_q),
+					vh.avatarRecencyRingShowHidden,
+					&st::menuIconStealth,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().visualAndHub();
+						s.avatarRecencyRingShowHidden = on;
+						UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Ring Time Thresholds (Click to Cycle)"_q, u"عتبات الحلقة الزمنية (انقر للتبديل)"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				const auto t1Lbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Very Recent (Lime): < %1"_q, u"حديث جداً (أخضر فاتح): < %1"_q)
+						.arg(FormatThresholdMinutes(vh.ringVeryRecentMin)));
+				const auto t2Lbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Short Offline (Amber): < %1"_q, u"أوفلاين قصير (كهرماني): < %1"_q)
+						.arg(FormatThresholdMinutes(vh.ringShortOfflineMin)));
+				const auto t3Lbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Medium Offline (Orange): < %1h"_q, u"أوفلاين متوسط (برتقالي): < %1س"_q)
+						.arg(vh.ringMediumOfflineHours));
+				const auto t4Lbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Long Offline (Deep Red): > %1d"_q, u"أوفلاين طويل (أحمر داكن): > %1ي"_q)
+						.arg(vh.ringVeryLongDays));
+
+				const auto syncThresholdLabels = [t1Lbl, t2Lbl, t3Lbl, t4Lbl] {
+					const auto s = UnifiedSettings::Store::Instance().visualAndHub();
+					*t1Lbl = Tr(u"Very Recent (Lime): < %1"_q, u"حديث جداً (أخضر فاتح): < %1"_q)
+						.arg(FormatThresholdMinutes(s.ringVeryRecentMin));
+					*t2Lbl = Tr(u"Short Offline (Amber): < %1"_q, u"أوفلاين قصير (كهرماني): < %1"_q)
+						.arg(FormatThresholdMinutes(s.ringShortOfflineMin));
+					*t3Lbl = Tr(u"Medium Offline (Orange): < %1h"_q, u"أوفلاين متوسط (برتقالي): < %1س"_q)
+						.arg(s.ringMediumOfflineHours);
+					*t4Lbl = Tr(u"Long Offline (Deep Red): > %1d"_q, u"أوفلاين طويل (أحمر داكن): > %1ي"_q)
+						.arg(s.ringVeryLongDays);
+				};
+
+				Settings::AddButtonWithIcon(
+					v,
+					t1Lbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().visualAndHub();
+					static constexpr std::array<int, 5> kVals = { 5, 10, 15, 30, 60 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.ringVeryRecentMin == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.ringVeryRecentMin = next;
+					if (s.ringShortOfflineMin <= s.ringVeryRecentMin) {
+						s.ringShortOfflineMin = s.ringVeryRecentMin + 30;
+					}
+					UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					syncThresholdLabels();
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					t2Lbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().visualAndHub();
+					static constexpr std::array<int, 5> kVals = { 60, 120, 240, 360, 480 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.ringShortOfflineMin == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.ringShortOfflineMin = std::max(next, s.ringVeryRecentMin + 15);
+					if (s.ringMediumOfflineHours * 60 <= s.ringShortOfflineMin) {
+						s.ringMediumOfflineHours = (s.ringShortOfflineMin / 60) + 2;
+					}
+					UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					syncThresholdLabels();
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					t3Lbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().visualAndHub();
+					static constexpr std::array<int, 4> kVals = { 12, 24, 48, 72 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.ringMediumOfflineHours == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.ringMediumOfflineHours = std::max(next, (s.ringShortOfflineMin / 60) + 1);
+					if (s.ringVeryLongDays * 24 <= s.ringMediumOfflineHours) {
+						s.ringVeryLongDays = (s.ringMediumOfflineHours / 24) + 1;
+					}
+					UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					syncThresholdLabels();
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					t4Lbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().visualAndHub();
+					static constexpr std::array<int, 4> kVals = { 3, 7, 14, 30 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.ringVeryLongDays == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.ringVeryLongDays = std::max(next, (s.ringMediumOfflineHours / 24) + 1);
+					UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					syncThresholdLabels();
+				});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Unified Hub Behavior"_q, u"سلوك Unified Hub"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				addToggle(
+					Tr(u"In-Chat Account Switcher (Unified Hub)"_q, u"مبدّل الحساب الفوري داخل محادثات Unified Hub"_q),
+					vh.unifiedInChatAccountSwitcherEnabled,
+					&st::menuIconProfile,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().visualAndHub();
+						s.unifiedInChatAccountSwitcherEnabled = on;
+						UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					});
+				addToggle(
+					Tr(u"Sort Unified Hub Chats Newest First"_q, u"ترتيب محادثات Unified Hub من الأحدث للأقدم"_q),
+					vh.unifiedHubSortNewestFirst,
+					&st::menuIconSchedule,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().visualAndHub();
+						s.unifiedHubSortNewestFirst = on;
+						UnifiedSettings::Store::Instance().setVisualAndHub(s);
+					});
 			}
-		});
 
-		const auto retLabel = box->lifetime().make_state<rpl::variable<QString>>(
-			Tr(u"Retention: %1 days (7 / 14 / 30)"_q, u"مدة الاحتفاظ: %1 يوماً (7 / 14 / 30)"_q).arg(act.retentionDays));
-		const auto retBtn = Settings::AddButtonWithIcon(
-			v,
-			retLabel->value(),
-			st::settingsButton,
-			{ &st::menuIconSchedule });
-		retBtn->setClickedCallback([=] {
-			auto s = UnifiedSettings::Store::Instance().activityLog();
-			s.retentionDays = (s.retentionDays == 7) ? 14 : (s.retentionDays == 14) ? 30 : 7;
-			UnifiedSettings::Store::Instance().setActivityLog(s);
-			ActivityLogStore::Instance().pruneRetention(s.retentionDays, s.maxRows);
-			*retLabel = Tr(u"Retention: %1 days (7 / 14 / 30)"_q, u"مدة الاحتفاظ: %1 يوماً (7 / 14 / 30)"_q).arg(s.retentionDays);
-			if (const auto c = weakCtrl.get()) {
-				c->showToast(Tr(u"Retention updated to %1 days"_q, u"تم ضبط الاحتفاظ على %1 يوماً"_q).arg(s.retentionDays));
+			// =================================================================
+			// TAB 1: PROTECTION (Cold DM Guard & PEER_FLOOD Auto-Freeze)
+			// =================================================================
+			else if (*activeTab == 1) {
+				const auto pCfg = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Current Account Protection"_q, u"حماية الحساب النشط حالياً"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				addToggle(
+					Tr(u"Cold DM Guard (Stranger Cooldown)"_q, u"حارس رسائل الغرباء (Cold DM Guard)"_q),
+					pCfg.coldDmGuardEnabled,
+					&st::menuIconLock,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+						s.coldDmGuardEnabled = on;
+						UnifiedSettings::Store::Instance().setProtectionFor(activeAccountId, s);
+					});
+
+				const auto cdLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Cold DM Cooldown: %1s"_q, u"الفاصل بين رسائل الغرباء: %1ث"_q)
+						.arg(pCfg.coldDmCooldownSec));
+				Settings::AddButtonWithIcon(
+					v,
+					cdLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+					static constexpr std::array<int, 5> kVals = { 20, 30, 45, 60, 90 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.coldDmCooldownSec == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.coldDmCooldownSec = next;
+					UnifiedSettings::Store::Instance().setProtectionFor(activeAccountId, s);
+					*cdLbl = Tr(u"Cold DM Cooldown: %1s"_q, u"الفاصل بين رسائل الغرباء: %1ث"_q).arg(next);
+				});
+
+				const auto limLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Daily Cold DM Warning Limit: %1"_q, u"حد التحذير اليومي لرسائل الغرباء: %1"_q)
+						.arg(pCfg.coldDmDailyWarnThreshold));
+				Settings::AddButtonWithIcon(
+					v,
+					limLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconStats }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+					static constexpr std::array<int, 4> kVals = { 10, 20, 30, 50 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.coldDmDailyWarnThreshold == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.coldDmDailyWarnThreshold = next;
+					UnifiedSettings::Store::Instance().setProtectionFor(activeAccountId, s);
+					*limLbl = Tr(u"Daily Cold DM Warning Limit: %1"_q, u"حد التحذير اليومي لرسائل الغرباء: %1"_q).arg(next);
+				});
+
+				addToggle(
+					Tr(u"Auto-Freeze on PEER_FLOOD"_q, u"تجميد تلقائي عند خطأ PEER_FLOOD"_q),
+					pCfg.autoFreezeOnPeerFlood,
+					&st::menuIconBlock,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+						s.autoFreezeOnPeerFlood = on;
+						UnifiedSettings::Store::Instance().setProtectionFor(activeAccountId, s);
+					});
+
+				const auto frLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Auto-Freeze Duration: %1m"_q, u"مدة التجميد التلقائي: %1د"_q)
+						.arg(pCfg.autoFreezeMinutes));
+				Settings::AddButtonWithIcon(
+					v,
+					frLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
+					static constexpr std::array<int, 4> kVals = { 15, 20, 30, 60 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.autoFreezeMinutes == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.autoFreezeMinutes = next;
+					UnifiedSettings::Store::Instance().setProtectionFor(activeAccountId, s);
+					*frLbl = Tr(u"Auto-Freeze Duration: %1m"_q, u"مدة التجميد التلقائي: %1د"_q).arg(next);
+				});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+				Settings::AddButtonWithIcon(
+					v,
+					rpl::single(Tr(u"Open Account Health & Batch @SpamBot Audit"_q, u"فتح لوحة صحة الحسابات والفحص الجماعي"_q)),
+					st::settingsButton,
+					{ &st::menuIconSettings }
+				)->setClickedCallback([=] {
+					if (const auto c = weakCtrl.get()) {
+						Ayu::PowerTools::ShowAccountHealthBox(c);
+					}
+				});
 			}
-		});
 
-		const auto clearBtn = Settings::AddButtonWithIcon(
-			v,
-			rpl::single(Tr(u"Clear Entire Activity Log"_q, u"مسح سجل النشاط بالكامل"_q)),
-			st::settingsButton,
-			{ &st::menuIconDelete });
-		clearBtn->setClickedCallback([=] {
-			ActivityLogStore::Instance().clearAll([=] {
-				if (const auto c = weakCtrl.get()) {
-					c->showToast(Tr(u"Activity Log cleared"_q, u"تم مسح سجل النشاط بالكامل"_q));
-				}
-			});
-		});
+			// =================================================================
+			// TAB 2: SEARCH+ & INTELLIGENCE TOOLS
+			// =================================================================
+			else if (*activeTab == 2) {
+				const auto intel = UnifiedSettings::Store::Instance().intelligence();
 
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Search+ & Group Intelligence"_q, u"البحث المتقدم واستخبارات المجموعات"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				addToggle(Tr(u"Search+ (Multi-Query & ID Lookup)"_q, u"البحث المتقدم والبحث بالمعرّف"_q),
+					intel.searchPlusEnabled, &st::menuIconSearch, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().intelligence();
+						s.searchPlusEnabled = on;
+						UnifiedSettings::Store::Instance().setIntelligence(s);
+					});
+				addToggle(Tr(u"Real-Time Online Members Filter"_q, u"فلتر الأونلاين اللحظي"_q),
+					intel.onlineFilterEnabled, &st::menuIconGroups, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().intelligence();
+						s.onlineFilterEnabled = on;
+						UnifiedSettings::Store::Instance().setIntelligence(s);
+					});
+				addToggle(Tr(u"Channel Inspector (Invite Cards)"_q, u"محقّق القنوات وروابط الدعوة"_q),
+					intel.channelInspectorEnabled, &st::menuIconStats, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().intelligence();
+						s.channelInspectorEnabled = on;
+						UnifiedSettings::Store::Instance().setIntelligence(s);
+					});
+				addToggle(Tr(u"Contact Self Name (Tap Profile)"_q, u"الاسم الحقيقي لجهات الاتصال"_q),
+					intel.contactSelfNameEnabled, &st::menuIconInfo, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().intelligence();
+						s.contactSelfNameEnabled = on;
+						UnifiedSettings::Store::Instance().setIntelligence(s);
+					});
+				addToggle(Tr(u"Round Video Client Badge"_q, u"شارة جهاز الفيديوهات الدائرية"_q),
+					intel.roundVideoClientDetectorEnabled, &st::menuIconStoriesPosted, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().intelligence();
+						s.roundVideoClientDetectorEnabled = on;
+						UnifiedSettings::Store::Instance().setIntelligence(s);
+					});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+				const auto delimLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Multi-Query Delimiter: %1"_q, u"فاصل البحث المتعدد: %1"_q).arg(intel.multiQueryDelimiter));
+				Settings::AddButtonWithIcon(
+					v,
+					delimLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconEdit }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().intelligence();
+					const auto cur = s.multiQueryDelimiter;
+					s.multiQueryDelimiter = (cur == u"|"_q) ? u","_q : (cur == u","_q) ? u";"_q : u"|"_q;
+					UnifiedSettings::Store::Instance().setIntelligence(s);
+					*delimLbl = Tr(u"Multi-Query Delimiter: %1"_q, u"فاصل البحث المتعدد: %1"_q).arg(s.multiQueryDelimiter);
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					rpl::single(Tr(u"Open Search+ (%1 Saved Presets)"_q, u"فتح Search+ (%1 استعلام محفوظ)"_q)
+						.arg(int(intel.savedPresets.size()))),
+					st::settingsButton,
+					{ &st::menuIconSearch }
+				)->setClickedCallback([=] {
+					if (const auto c = weakCtrl.get()) {
+						Ayu::Intelligence::ShowSearchPlusBox(c, nullptr);
+					}
+				});
+			}
+
+			// =================================================================
+			// TAB 3: ACTIVITY LOG, WATCHLIST LIVE TOAST & IGNORED CONTACTS
+			// =================================================================
+			else {
+				const auto act = UnifiedSettings::Store::Instance().activityLog();
+
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Unified Contacts Activity Log"_q, u"سجل نشاط جهات الاتصال الموحّد"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				addToggle(Tr(u"Passive Multi-Account Activity Log"_q, u"سجل النشاط السلبي متعدد الحسابات"_q),
+					act.enabled, &st::menuIconSchedule, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.enabled = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+				addToggle(Tr(u"Watchlist Live Toast Alerts"_q, u"إشعار دخول وكتابة فوري لقائمة المراقبة"_q),
+					act.watchlistLiveToastEnabled, &st::menuIconNotifications, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.watchlistLiveToastEnabled = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+				const auto wtCdLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Watchlist Toast Cooldown: %1s"_q, u"فاصل إشعارات المراقبة: %1ث"_q)
+						.arg(act.watchlistToastCooldownSec));
+				Settings::AddButtonWithIcon(
+					v,
+					wtCdLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().activityLog();
+					static constexpr std::array<int, 5> kVals = { 15, 30, 45, 60, 120 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.watchlistToastCooldownSec == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.watchlistToastCooldownSec = next;
+					UnifiedSettings::Store::Instance().setActivityLog(s);
+					*wtCdLbl = Tr(u"Watchlist Toast Cooldown: %1s"_q, u"فاصل إشعارات المراقبة: %1ث"_q).arg(next);
+				});
+				addToggle(Tr(u"Online / Offline & Duration"_q, u"الاتصال/المغادرة ومدة الأونلاين"_q),
+					act.trackOnlineOffline, &st::menuIconStats, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.trackOnlineOffline = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+				addToggle(Tr(u"Typing / Recording Activity"_q, u"رصد الكتابة والتسجيل"_q),
+					act.trackTyping, &st::menuIconEdit, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.trackTyping = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+				addToggle(Tr(u"Profile Changes (Name / Photo)"_q, u"تغييرات الاسم والمعرّف والصورة"_q),
+					act.trackProfileChanges, &st::menuIconProfile, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.trackProfileChanges = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+				addToggle(Tr(u"Shared Group Activity"_q, u"نشاط المجموعات المشتركة"_q),
+					act.trackGroupActivity, &st::menuIconGroups, [=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().activityLog();
+						s.trackGroupActivity = on;
+						UnifiedSettings::Store::Instance().setActivityLog(s);
+					});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+
+				// Quick Win #1: Live rpl::variable counter for Manage Ignored Contacts (N)
+				auto ignoredText = ignoredCountVar->value(
+				) | rpl::map([](int n) {
+					return Tr(
+						u"Manage Ignored Contacts (%1)"_q,
+						u"إدارة جهات الاتصال المُتجاهلة (%1)"_q).arg(n);
+				});
+				Settings::AddButtonWithIcon(
+					v,
+					std::move(ignoredText),
+					st::settingsButton,
+					{ &st::menuIconBlock }
+				)->setClickedCallback([=] {
+					if (const auto c = weakCtrl.get()) {
+						ShowIgnoredContactsBox(c);
+					}
+				});
+
+				const auto retLabel = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Retention: %1 days (7 / 14 / 30)"_q, u"مدة الاحتفاظ: %1 يوماً (7 / 14 / 30)"_q)
+						.arg(act.retentionDays));
+				Settings::AddButtonWithIcon(
+					v,
+					retLabel->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().activityLog();
+					s.retentionDays = (s.retentionDays == 7) ? 14 : (s.retentionDays == 14) ? 30 : 7;
+					UnifiedSettings::Store::Instance().setActivityLog(s);
+					ActivityLogStore::Instance().pruneRetention(s.retentionDays, s.maxRows);
+					*retLabel = Tr(u"Retention: %1 days (7 / 14 / 30)"_q, u"مدة الاحتفاظ: %1 يوماً (7 / 14 / 30)"_q)
+						.arg(s.retentionDays);
+					if (const auto c = weakCtrl.get()) {
+						c->showToast(Tr(u"Retention updated to %1 days"_q, u"تم ضبط الاحتفاظ على %1 يوماً"_q).arg(s.retentionDays));
+					}
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					rpl::single(Tr(u"Clear Entire Activity Log"_q, u"مسح سجل النشاط بالكامل"_q)),
+					st::settingsButton,
+					{ &st::menuIconDelete }
+				)->setClickedCallback([=] {
+					ContactsActivityTracker::Instance().flushNow();
+					ActivityLogStore::Instance().clearAll([=] {
+						ContactsActivityTracker::Instance().resetTodayCount();
+						if (const auto c = weakCtrl.get()) {
+							c->showToast(Tr(u"Activity Log cleared"_q, u"تم مسح سجل النشاط بالكامل"_q));
+						}
+					});
+				});
+			}
+
+			v->resizeToWidth(weakBox->width());
+		};
+
+		(*rebuildFn)();
 		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 	}));
 }

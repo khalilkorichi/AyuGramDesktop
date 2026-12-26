@@ -13,6 +13,8 @@
 #include <QtGui/QColor>
 #include <QtCore/QString>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,6 +57,7 @@ public:
 	static Manager &Instance();
 
 	void initialize();
+	void shutdown();
 
 	[[nodiscard]] const std::vector<UnifiedChatEntry> &entries() const {
 		return _entries;
@@ -95,11 +98,21 @@ public:
 		return _uiState;
 	}
 
+	[[nodiscard]] bool isPeerTracked(PeerId peerId) const noexcept {
+		return peerId && _trackedPeerIds.find(peerId.value) != _trackedPeerIds.end();
+	}
+
 	[[nodiscard]] rpl::producer<> changes() const {
 		return _changes.events();
 	}
+	[[nodiscard]] rpl::producer<std::pair<ID, PeerId>> activityUpdates() const {
+		return _activityUpdates.events();
+	}
 	[[nodiscard]] rpl::producer<int> unreadCountValue() const {
 		return _unreadCount.value();
+	}
+	[[nodiscard]] rpl::producer<> unreadBadgeUpdates() const {
+		return _unreadBadgeUpdates.events();
 	}
 
 	void refreshUnreadCount();
@@ -107,16 +120,31 @@ public:
 private:
 	Manager();
 	void persistOrder();
+	void rebuildTrackedPeerIndex();
+	void attachSessions();
+	void scheduleUnreadRefresh();
+
+	struct AttachedSession {
+		Main::Session *session = nullptr;
+		rpl::lifetime lifetime;
+	};
 
 	bool _initialized = false;
 	std::vector<UnifiedChatEntry> _entries;
+	std::unordered_set<uint64> _trackedPeerIds;
 	std::map<std::pair<ID, ID>, ChatMeta> _meta;
 	rpl::event_stream<> _changes;
+	rpl::event_stream<std::pair<ID, PeerId>> _activityUpdates;
+	rpl::event_stream<> _unreadBadgeUpdates;
 	rpl::variable<int> _unreadCount = 0;
 	base::Timer _refreshTimer;
+	base::Timer _unreadDebounceTimer;
 	UiState _uiState;
 	crl::time _lastOnlineRefreshMs = 0;
 	crl::time _onlineFloodUntilMs = 0;
+	std::unordered_map<ID, AttachedSession> _attachedSessions;
+	std::unordered_map<Main::Account*, rpl::lifetime> _accountLifetimes;
+	rpl::lifetime _lifetime;
 
 };
 

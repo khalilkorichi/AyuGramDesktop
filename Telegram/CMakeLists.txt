@@ -282,6 +282,7 @@ set(ayugram_files
         ayu/features/filters/filters_cache_controller.h
         ayu/features/filters/filters_utils.cpp
         ayu/features/filters/filters_utils.h
+        ayu/features/account_health/batch_spambot_audit_core.h
         ayu/features/account_health/cold_dm_guard_core.h
         ayu/features/account_health/protection_manager.cpp
         ayu/features/account_health/protection_manager.h
@@ -295,8 +296,10 @@ set(ayugram_files
         ayu/features/activity_log/activity_log_store.h
         ayu/features/activity_log/activity_timeline_box.cpp
         ayu/features/activity_log/activity_timeline_box.h
+        ayu/features/activity_log/contact_insights_core.h
         ayu/features/activity_log/contacts_activity_tracker.cpp
         ayu/features/activity_log/contacts_activity_tracker.h
+        ayu/features/activity_log/watchlist_toast_core.h
         ayu/features/common_chats_typing/common_chats_typing_core.h
         ayu/features/common_chats_typing/common_chats_typing_tracker.cpp
         ayu/features/common_chats_typing/common_chats_typing_tracker.h
@@ -312,6 +315,7 @@ set(ayugram_files
         ayu/features/intelligence/round_video_detector.cpp
         ayu/features/intelligence/round_video_detector.h
         ayu/features/intelligence/round_video_detector_core.h
+        ayu/features/intelligence/search_presets_core.h
         ayu/features/avatar_recency_ring/avatar_recency_ring.cpp
         ayu/features/avatar_recency_ring/avatar_recency_ring.h
         ayu/features/avatar_recency_ring/avatar_recency_ring_core.h

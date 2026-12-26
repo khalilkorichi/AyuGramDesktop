@@ -125,7 +125,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_infra.h"
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
 
 
 namespace Core {
@@ -302,6 +304,8 @@ Application::~Application() {
 	closeAdditionalWindows();
 
 	_private->proxyRotation = nullptr;
+	Ayu::AccountHealth::SpamBotChecker::Instance().shutdown();
+	Ayu::UnifiedHub::Manager::Instance().shutdown();
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().shutdown();
 	_domain->finish();
 	Ayu::ActivityLog::ContactsActivityTracker::Instance().shutdown();

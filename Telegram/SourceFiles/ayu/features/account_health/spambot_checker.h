@@ -6,9 +6,12 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
+#include "ayu/features/account_health/batch_spambot_audit_core.h"
 #include "base/basic_types.h"
+#include "base/timer.h"
 
 #include <QtCore/QString>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -40,6 +43,7 @@ public:
 	static SpamBotChecker &Instance();
 
 	void initialize();
+	void shutdown();
 
 	[[nodiscard]] HealthInfo healthFor(uint64 userId) const;
 	[[nodiscard]] bool isChecking(uint64 userId) const;
@@ -47,6 +51,14 @@ public:
 
 	void checkAccount(uint64 userId);
 	void checkAllAccounts();
+	void startBatchAudit();
+	void cancelBatchAudit();
+	[[nodiscard]] BatchAuditProgress batchAuditProgress() const noexcept {
+		return _batchQueue.progress();
+	}
+	[[nodiscard]] bool isBatchAuditing() const noexcept {
+		return _batchQueue.progress().isActive();
+	}
 	void openSpamBotChat(
 		not_null<Window::SessionController*> controller,
 		uint64 userId);
@@ -56,7 +68,7 @@ public:
 	}
 
 private:
-	SpamBotChecker() = default;
+	SpamBotChecker();
 
 	void startWithPeer(uint64 userId, PeerId botPeerId);
 	void pollReply(uint64 userId, PeerId botPeerId, int beforeMsgId, int attempt);
@@ -68,8 +80,12 @@ private:
 		bool persist);
 
 	bool _initialized = false;
+	bool _shuttingDown = false;
 	std::unordered_map<uint64, HealthInfo> _cache;
 	std::unordered_set<uint64> _checking;
+	std::unordered_map<uint64, std::shared_ptr<bool>> _checkTokens;
+	BatchAuditQueue _batchQueue;
+	base::Timer _batchJitterTimer;
 	rpl::event_stream<> _changes;
 
 };

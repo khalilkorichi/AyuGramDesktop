@@ -10,8 +10,10 @@
 #include "ayu/features/intelligence/channel_inspector.h"
 #include "ayu/features/intelligence/multi_query_search_core.h"
 #include "ayu/features/intelligence/online_members_core.h"
+#include "ayu/features/intelligence/search_presets_core.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
 #include "data/data_changes.h"
@@ -42,8 +44,10 @@
 
 #include <QtCore/QDateTime>
 #include <QtCore/QPointer>
+#include <QtGui/QLinearGradient>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPen>
+#include <QtGui/QWheelEvent>
 #include <algorithm>
 #include <map>
 #include <unordered_map>
@@ -524,7 +528,290 @@ private:
 
 };
 
-// Rich Member Intelligence Card with Avatar, live Online dot, Status Pill, and Msgs/Profile/DM buttons
+// Single-row horizontally scrollable Saved Search+ Presets bar (+ Save + clickable pills with ×)
+class SavedPresetsBar final : public Ui::RpWidget {
+public:
+	SavedPresetsBar(
+		QWidget *parent,
+		Fn<void()> onSaveCurrent,
+		Fn<void(QString)> onApplyPreset,
+		Fn<void(QString)> onDeletePreset)
+	: RpWidget(parent)
+	, _onSaveCurrent(std::move(onSaveCurrent))
+	, _onApplyPreset(std::move(onApplyPreset))
+	, _onDeletePreset(std::move(onDeletePreset)) {
+		setMouseTracking(true);
+		resize(width(), 34);
+	}
+
+	void setPresets(std::vector<UnifiedSettings::SavedSearchPreset> presets) {
+		_presets = std::move(presets);
+		_hovered = -1;
+		_hoverDelete = false;
+		layoutPills(width());
+		update();
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		layoutPills(newWidth);
+		return 34;
+	}
+
+	void resizeEvent(QResizeEvent *) override {
+		layoutPills(width());
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		p.save();
+		p.setClipRect(QRect(4, 0, std::max(0, width() - 8), height() - st::lineWidth));
+		p.setFont(st::dialogsDateFont);
+
+		// Pill 0: "+ Save" button
+		const auto saveRect = _saveRect.translated(-_scrollX, 0);
+		if (saveRect.right() >= 0 && saveRect.left() <= width()) {
+			const auto blue = st::windowBgActive->c;
+			p.setPen(QPen(QColor(blue.red(), blue.green(), blue.blue(), 110), 1.0));
+			p.setBrush(_hoverSave ? blue : QColor(blue.red(), blue.green(), blue.blue(), 28));
+			p.drawRoundedRect(saveRect, 11, 11);
+			p.setPen(_hoverSave ? Qt::white : blue);
+			p.drawText(saveRect, Qt::AlignCenter, Tr(u"+ Save"_q, u"+ حفظ"_q));
+		}
+
+		// Saved preset pills
+		const auto violet = QColor(0x8B, 0x5C, 0xF6);
+		for (auto i = 0; i < int(_presets.size()); ++i) {
+			const auto r = _pillRects[i].translated(-_scrollX, 0);
+			if (r.right() < 0 || r.left() > width()) continue;
+			const auto hov = (i == _hovered) && !_dragMoved;
+			p.setPen(QPen(QColor(violet.red(), violet.green(), violet.blue(), 80), 1.0));
+			p.setBrush(hov
+				? QColor(violet.red(), violet.green(), violet.blue(), 46)
+				: QColor(violet.red(), violet.green(), violet.blue(), 22));
+			p.drawRoundedRect(r, 11, 11);
+
+			const auto delR = _delRects[i].translated(-_scrollX, 0);
+			const auto textW = std::max(0, delR.left() - (r.left() + 9) - 2);
+			p.setPen(st::windowFg);
+			p.drawText(
+				QRect(r.left() + 9, r.top(), textW, r.height()),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsDateFont->elided(IsolateBidi(_presets[i].label), textW));
+
+			const auto delHov = hov && _hoverDelete;
+			if (delHov) {
+				p.setPen(Qt::NoPen);
+				p.setBrush(QColor(0xEF, 0x44, 0x44, 200));
+				p.drawEllipse(delR);
+			}
+			p.setPen(delHov ? Qt::white : st::windowSubTextFg->c);
+			p.drawText(delR, Qt::AlignCenter, u"×"_q);
+		}
+		p.restore();
+
+		const auto maxS = maxScrollX();
+		if (maxS > 0) {
+			const auto bg = st::boxBg->c;
+			const auto bgTrans = QColor(bg.red(), bg.green(), bg.blue(), 0);
+			if (_scrollX > 2) {
+				QLinearGradient lg(0, 0, 24, 0);
+				lg.setColorAt(0.0, bg);
+				lg.setColorAt(1.0, bgTrans);
+				p.fillRect(QRect(0, 0, 24, height() - st::lineWidth), lg);
+				p.setPen(QPen(_hoverLeft ? st::windowFg->c : st::windowSubTextFg->c, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = height() / 2.0;
+				p.drawLine(QPointF(10.0, cy - 3.5), QPointF(6.5, cy));
+				p.drawLine(QPointF(6.5, cy), QPointF(10.0, cy + 3.5));
+			}
+			if (_scrollX < maxS - 2) {
+				QLinearGradient rg(width() - 24, 0, width(), 0);
+				rg.setColorAt(0.0, bgTrans);
+				rg.setColorAt(1.0, bg);
+				p.fillRect(QRect(width() - 24, 0, 24, height() - st::lineWidth), rg);
+				p.setPen(QPen(_hoverRight ? st::windowFg->c : st::windowSubTextFg->c, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				const auto cy = height() / 2.0;
+				const auto rx = width() - 10.0;
+				p.drawLine(QPointF(rx, cy - 3.5), QPointF(rx + 3.5, cy));
+				p.drawLine(QPointF(rx + 3.5, cy), QPointF(rx, cy + 3.5));
+			}
+		}
+	}
+
+	void wheelEvent(QWheelEvent *e) override {
+		if (maxScrollX() <= 0) {
+			e->ignore();
+			return;
+		}
+		const auto delta = (e->angleDelta().x() != 0) ? e->angleDelta().x() : e->angleDelta().y();
+		if (delta == 0) {
+			e->ignore();
+			return;
+		}
+		setScrollX(_scrollX - (delta / 2));
+		e->accept();
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) return;
+		const auto maxS = maxScrollX();
+		if (maxS > 0 && _scrollX > 2 && e->pos().x() <= 20) {
+			setScrollX(_scrollX - std::max(80, width() / 2));
+			return;
+		}
+		if (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 20) {
+			setScrollX(_scrollX + std::max(80, width() / 2));
+			return;
+		}
+		_dragActive = true;
+		_dragMoved = false;
+		_dragStartX = e->pos().x();
+		_dragStartScrollX = _scrollX;
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_dragActive) {
+			const auto dx = e->pos().x() - _dragStartX;
+			if (std::abs(dx) >= 6) {
+				_dragMoved = true;
+				setCursor(Qt::ClosedHandCursor);
+			}
+			if (_dragMoved) {
+				setScrollX(_dragStartScrollX - dx);
+				return;
+			}
+		}
+		const auto maxS = maxScrollX();
+		const auto overL = (maxS > 0 && _scrollX > 2 && e->pos().x() <= 20);
+		const auto overR = (maxS > 0 && _scrollX < maxS - 2 && e->pos().x() >= width() - 20);
+		const auto pt = e->pos() + QPoint(_scrollX, 0);
+		const auto overSave = !overL && !overR && _saveRect.contains(pt);
+		auto found = -1;
+		auto overDel = false;
+		if (!overL && !overR && !overSave) {
+			for (auto i = 0; i < int(_pillRects.size()); ++i) {
+				if (_pillRects[i].contains(pt)) {
+					found = i;
+					overDel = _delRects[i].contains(pt);
+					break;
+				}
+			}
+		}
+		if (_hovered != found || _hoverSave != overSave || _hoverDelete != overDel
+			|| _hoverLeft != overL || _hoverRight != overR) {
+			_hovered = found;
+			_hoverSave = overSave;
+			_hoverDelete = overDel;
+			_hoverLeft = overL;
+			_hoverRight = overR;
+			setCursor((found >= 0 || overSave || overL || overR) ? style::cur_pointer : style::cur_default);
+			if (found >= 0 && !overDel) {
+				setToolTip(_presets[found].query);
+			} else {
+				setToolTip(QString());
+			}
+			update();
+		}
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton || !_dragActive) return;
+		const auto moved = _dragMoved;
+		_dragActive = false;
+		_dragMoved = false;
+		if (moved) {
+			setCursor(style::cur_default);
+			update();
+			return;
+		}
+		const auto pt = e->pos() + QPoint(_scrollX, 0);
+		if (_saveRect.contains(pt)) {
+			if (_onSaveCurrent) _onSaveCurrent();
+			return;
+		}
+		for (auto i = 0; i < int(_pillRects.size()); ++i) {
+			if (_pillRects[i].contains(pt)) {
+				if (_delRects[i].contains(pt)) {
+					if (_onDeletePreset) _onDeletePreset(_presets[i].id);
+				} else {
+					if (_onApplyPreset) _onApplyPreset(_presets[i].query);
+				}
+				return;
+			}
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hovered >= 0 || _hoverSave || _hoverDelete || _hoverLeft || _hoverRight) {
+			_hovered = -1;
+			_hoverSave = _hoverDelete = _hoverLeft = _hoverRight = false;
+			setToolTip(QString());
+			if (!_dragActive) setCursor(style::cur_default);
+			update();
+		}
+	}
+
+private:
+	[[nodiscard]] int maxScrollX() const {
+		return std::max(0, _contentWidth - width());
+	}
+
+	void setScrollX(int next) {
+		const auto clamped = std::clamp(next, 0, maxScrollX());
+		if (_scrollX != clamped) {
+			_scrollX = clamped;
+			update();
+		}
+	}
+
+	void layoutPills(int w) {
+		const auto y = 5;
+		const auto h = 23;
+		const auto gap = 6;
+		auto x = 16;
+
+		const auto saveLbl = Tr(u"+ Save"_q, u"+ حفظ"_q);
+		const auto saveW = st::dialogsDateFont->width(saveLbl) + 16;
+		_saveRect = QRect(x, y, saveW, h);
+		x += saveW + gap;
+
+		_pillRects.resize(_presets.size());
+		_delRects.resize(_presets.size());
+		for (auto i = 0; i < int(_presets.size()); ++i) {
+			const auto labelW = std::min(st::dialogsDateFont->width(_presets[i].label), 130);
+			const auto pw = 9 + labelW + 4 + 16 + 4;
+			_pillRects[i] = QRect(x, y, pw, h);
+			_delRects[i] = QRect(x + pw - 20, y + (h - 16) / 2, 16, 16);
+			x += pw + gap;
+		}
+		_contentWidth = x + 16 - gap;
+		_scrollX = std::clamp(_scrollX, 0, std::max(0, _contentWidth - w));
+	}
+
+	std::vector<UnifiedSettings::SavedSearchPreset> _presets;
+	QRect _saveRect;
+	std::vector<QRect> _pillRects;
+	std::vector<QRect> _delRects;
+	Fn<void()> _onSaveCurrent;
+	Fn<void(QString)> _onApplyPreset;
+	Fn<void(QString)> _onDeletePreset;
+	int _contentWidth = 0;
+	int _scrollX = 0;
+	int _hovered = -1;
+	bool _hoverSave = false;
+	bool _hoverDelete = false;
+	bool _hoverLeft = false;
+	bool _hoverRight = false;
+	bool _dragActive = false;
+	bool _dragMoved = false;
+	int _dragStartX = 0;
+	int _dragStartScrollX = 0;
+};
+
+// Rich Member Intelligence Card with optional Bulk DM checkbox, Avatar, live Online dot, Status Pill, and Msgs/Profile/DM buttons
 class MemberIntelCard final : public Ui::RpWidget {
 public:
 	MemberIntelCard(
@@ -534,14 +821,20 @@ public:
 		bool selected,
 		Fn<void()> onShowMsgs,
 		Fn<void()> onOpenProfile,
-		Fn<void()> onOpenDm)
+		Fn<void()> onOpenDm,
+		bool showBulkCheck = false,
+		bool bulkChecked = false,
+		Fn<void()> onToggleBulk = nullptr)
 	: RpWidget(parent)
 	, _session(std::move(session))
 	, _info(std::move(info))
 	, _selected(selected)
+	, _showBulkCheck(showBulkCheck)
+	, _bulkChecked(bulkChecked)
 	, _onShowMsgs(std::move(onShowMsgs))
 	, _onOpenProfile(std::move(onOpenProfile))
-	, _onOpenDm(std::move(onOpenDm)) {
+	, _onOpenDm(std::move(onOpenDm))
+	, _onToggleBulk(std::move(onToggleBulk)) {
 		setMouseTracking(true);
 		resize(width(), 62);
 	}
@@ -558,16 +851,38 @@ protected:
 
 		const auto card = rect().adjusted(16, 3, -16, -3);
 		p.setPen(QPen(
-			_selected
-				? st::windowBgActive->c
+			(_selected || _bulkChecked)
+				? (_bulkChecked ? QColor(0x22, 0xC5, 0x5E) : st::windowBgActive->c)
 				: (_hoverCard ? _info.statusColor : st::windowBgOver->c),
-			_selected ? 1.4 : 1.0));
+			(_selected || _bulkChecked) ? 1.4 : 1.0));
 		p.setBrush(_hoverCard ? st::windowBgOver : st::windowBg);
 		p.drawRoundedRect(card, 10, 10);
 
+		auto photoX = card.left() + 10;
+		if (_showBulkCheck) {
+			const auto cbSize = 18;
+			const auto cbY = card.top() + (card.height() - cbSize) / 2;
+			_checkRect = QRect(photoX, cbY, cbSize, cbSize);
+			const auto green = QColor(0x22, 0xC5, 0x5E);
+			p.setPen(_bulkChecked
+				? Qt::NoPen
+				: QPen(_hoverCheck ? green : st::windowSubTextFg->c, 1.4));
+			p.setBrush(_bulkChecked ? green : QColor(0, 0, 0, 0));
+			p.drawRoundedRect(_checkRect, 5, 5);
+			if (_bulkChecked) {
+				p.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				p.drawLine(QPointF(_checkRect.left() + 4.5, _checkRect.center().y()),
+					QPointF(_checkRect.left() + 7.5, _checkRect.bottom() - 4.5));
+				p.drawLine(QPointF(_checkRect.left() + 7.5, _checkRect.bottom() - 4.5),
+					QPointF(_checkRect.right() - 4.0, _checkRect.top() + 5.0));
+			}
+			photoX += cbSize + 8;
+		} else {
+			_checkRect = QRect();
+		}
+
 		// Avatar
 		const auto photoSize = 38;
-		const auto photoX = card.left() + 10;
 		const auto photoY = card.top() + (card.height() - photoSize) / 2;
 		const auto s = _session.get();
 		const auto u = (s && _info.userId) ? s->data().userLoaded(_info.userId) : nullptr;
@@ -662,11 +977,13 @@ protected:
 	void mouseMoveEvent(QMouseEvent *e) override {
 		const auto pos = e->pos();
 		const auto hc = rect().adjusted(16, 3, -16, -3).contains(pos);
+		const auto hcb = _showBulkCheck && _checkRect.adjusted(-4, -4, 4, 4).contains(pos);
 		const auto hm = _msgsRect.contains(pos);
 		const auto hp = _profileRect.contains(pos);
 		const auto hd = _dmRect.contains(pos);
-		if (hc != _hoverCard || hm != _hoverMsgs || hp != _hoverProfile || hd != _hoverDm) {
+		if (hc != _hoverCard || hcb != _hoverCheck || hm != _hoverMsgs || hp != _hoverProfile || hd != _hoverDm) {
 			_hoverCard = hc;
+			_hoverCheck = hcb;
 			_hoverMsgs = hm;
 			_hoverProfile = hp;
 			_hoverDm = hd;
@@ -676,8 +993,8 @@ protected:
 	}
 
 	void leaveEventHook(QEvent *e) override {
-		if (_hoverCard || _hoverMsgs || _hoverProfile || _hoverDm) {
-			_hoverCard = _hoverMsgs = _hoverProfile = _hoverDm = false;
+		if (_hoverCard || _hoverCheck || _hoverMsgs || _hoverProfile || _hoverDm) {
+			_hoverCard = _hoverCheck = _hoverMsgs = _hoverProfile = _hoverDm = false;
 			setCursor(style::cur_default);
 			update();
 		}
@@ -686,6 +1003,10 @@ protected:
 	void mousePressEvent(QMouseEvent *e) override {
 		if (e->button() != Qt::LeftButton) return;
 		const auto pos = e->pos();
+		if (_showBulkCheck && _checkRect.adjusted(-4, -4, 4, 4).contains(pos)) {
+			if (_onToggleBulk) _onToggleBulk();
+			return;
+		}
 		if (_dmRect.contains(pos)) {
 			if (_onOpenDm) _onOpenDm();
 			return;
@@ -703,14 +1024,19 @@ private:
 	base::weak_ptr<Main::Session> _session;
 	MemberIntel _info;
 	bool _selected = false;
+	bool _showBulkCheck = false;
+	bool _bulkChecked = false;
 	Fn<void()> _onShowMsgs;
 	Fn<void()> _onOpenProfile;
 	Fn<void()> _onOpenDm;
+	Fn<void()> _onToggleBulk;
 	mutable Ui::PeerUserpicView _userpic;
+	QRect _checkRect;
 	QRect _msgsRect;
 	QRect _profileRect;
 	QRect _dmRect;
 	bool _hoverCard = false;
+	bool _hoverCheck = false;
 	bool _hoverMsgs = false;
 	bool _hoverProfile = false;
 	bool _hoverDm = false;
@@ -892,6 +1218,7 @@ void ShowSearchPlusBox(
 			bool syncingLive = false;
 			uint64 selectedSenderId = 0;
 			QString selectedSenderName;
+			std::unordered_set<uint64> bulkSelectedIds;
 
 			// Live participants fetched from server + loaded messages
 			std::unordered_set<uint64> serverParticipantIds;
@@ -971,8 +1298,13 @@ void ShowSearchPlusBox(
 
 		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
 		const auto rebuildFn = std::make_shared<Fn<void()>>();
+		const auto runSearchFn = std::make_shared<Fn<void()>>();
 		const auto weakRebuild = std::weak_ptr<Fn<void()>>(rebuildFn);
-		box->lifetime().add([rebuildFn] { *rebuildFn = nullptr; });
+		const auto weakRunSearch = std::weak_ptr<Fn<void()>>(runSearchFn);
+		box->lifetime().add([rebuildFn, runSearchFn] {
+			*rebuildFn = nullptr;
+			*runSearchFn = nullptr;
+		});
 
 		const auto scheduleRebuild = [=] {
 			if (!weakBox || st->rebuildPending) return;
@@ -1012,8 +1344,95 @@ void ShowSearchPlusBox(
 					u"word1%1word2  ·  @user / ID / +phone / t.me/+invite"_q,
 					u"كلمة1%1كلمة2  ·  @معرّف / ID / رقم هاتف / رابط دعوة"_q).arg(delim)),
 				QString()),
-			QMargins(16, 4, 16, 6));
+			QMargins(16, 4, 16, 4));
 		const auto weakQuery = QPointer<Ui::InputField>(queryField);
+
+		const auto presetsBar = pinnedTop->add(object_ptr<SavedPresetsBar>(
+			pinnedTop,
+			[=] {
+				if (!weakQuery) return;
+				const auto qText = weakQuery->getLastText().trimmed();
+				if (qText.isEmpty()) {
+					if (const auto c = weakCtrl.get()) {
+						c->showToast(Tr(
+							u"Enter a search query first to save as a preset."_q,
+							u"اكتب عبارة البحث أولاً لحفظها كاستعلام جاهز."_q));
+					}
+					return;
+				}
+				auto curIntel = UnifiedSettings::Store::Instance().intelligence();
+				std::vector<SearchPresetCore> coreList;
+				coreList.reserve(curIntel.savedPresets.size());
+				for (const auto &p : curIntel.savedPresets) {
+					coreList.push_back(SearchPresetCore{
+						p.id.toStdString(),
+						p.label.toStdString(),
+						p.query.toStdString(),
+					});
+				}
+				if (!AddOrUpdateSearchPreset(coreList, "", qText.toStdString())) {
+					if (const auto c = weakCtrl.get()) {
+						c->showToast(Tr(
+							u"Preset limit reached (max 30). Delete an old preset first."_q,
+							u"تم بلوغ الحد الأقصى (30 استعلاماً). احذف استعلاماً قديماً أولاً."_q));
+					}
+					return;
+				}
+				curIntel.savedPresets.clear();
+				curIntel.savedPresets.reserve(coreList.size());
+				for (const auto &cp : coreList) {
+					curIntel.savedPresets.push_back(UnifiedSettings::SavedSearchPreset{
+						QString::fromStdString(cp.id),
+						QString::fromStdString(cp.label),
+						QString::fromStdString(cp.query),
+					});
+				}
+				UnifiedSettings::Store::Instance().setIntelligence(curIntel);
+				if (const auto c = weakCtrl.get()) {
+					c->showToast(Tr(u"Saved Search+ preset!"_q, u"تم حفظ استعلام Search+!"_q));
+				}
+			},
+			[weakQuery, weakRunSearch](QString presetQuery) {
+				if (!weakQuery) return;
+				weakQuery->setText(presetQuery);
+				if (const auto fn = weakRunSearch.lock(); fn && *fn) {
+					(*fn)();
+				}
+			},
+			[weakCtrl](QString presetId) {
+				auto curIntel = UnifiedSettings::Store::Instance().intelligence();
+				std::vector<SearchPresetCore> coreList;
+				coreList.reserve(curIntel.savedPresets.size());
+				for (const auto &p : curIntel.savedPresets) {
+					coreList.push_back(SearchPresetCore{
+						p.id.toStdString(),
+						p.label.toStdString(),
+						p.query.toStdString(),
+					});
+				}
+				if (RemoveSearchPresetById(coreList, presetId.toStdString())) {
+					curIntel.savedPresets.clear();
+					for (const auto &cp : coreList) {
+						curIntel.savedPresets.push_back(UnifiedSettings::SavedSearchPreset{
+							QString::fromStdString(cp.id),
+							QString::fromStdString(cp.label),
+							QString::fromStdString(cp.query),
+						});
+					}
+					UnifiedSettings::Store::Instance().setIntelligence(curIntel);
+					if (const auto c = weakCtrl.get()) {
+						c->showToast(Tr(u"Removed saved preset"_q, u"تم حذف الاستعلام المحفوظ"_q));
+					}
+				}
+			}));
+		presetsBar->setPresets(intel.savedPresets);
+		const auto weakPresetsBar = QPointer<SavedPresetsBar>(presetsBar);
+		UnifiedSettings::Store::Instance().changes(
+		) | rpl::on_next([weakPresetsBar] {
+			if (weakPresetsBar) {
+				weakPresetsBar->setPresets(UnifiedSettings::Store::Instance().intelligence().savedPresets);
+			}
+		}, box->lifetime());
 
 		SearchTabBar *tabBarRaw = nullptr;
 		if (isGroup) {
@@ -1405,11 +1824,14 @@ void ShowSearchPlusBox(
 
 		// IMPORTANT: capture by value [=] (NEVER [&]!) because addMemberCard is captured
 		// inside *rebuildFn and invoked asynchronously after the box init stack frame returns.
-		const auto addMemberCard = [=](const MemberIntel &m) {
+		const auto addMemberCard = [=](const MemberIntel &m, bool allowBulkCheck) {
 			if (!weakResults) return;
 			const auto uid = m.userId;
 			const auto mName = m.name;
 			const auto hasLocalMsgs = (m.messageCount > 0);
+			const auto isBulkEligible = allowBulkCheck && !m.isBot && (m.tier == MemberStatusTier::OnlineNow);
+			const auto isBulkChecked = isBulkEligible
+				&& (st->bulkSelectedIds.find(uid.bare) != st->bulkSelectedIds.end());
 			weakResults->add(object_ptr<MemberIntelCard>(
 				weakResults.data(),
 				weakSession,
@@ -1446,7 +1868,17 @@ void ShowSearchPlusBox(
 							c->showPeerHistory(u, Window::SectionShow::Way::Forward);
 						}
 					}
-				}));
+				},
+				isBulkEligible,
+				isBulkChecked,
+				isBulkEligible ? Fn<void()>([=] {
+					if (st->bulkSelectedIds.find(uid.bare) != st->bulkSelectedIds.end()) {
+						st->bulkSelectedIds.erase(uid.bare);
+					} else {
+						st->bulkSelectedIds.insert(uid.bare);
+					}
+					scheduleRebuild();
+				}) : Fn<void()>()));
 		};
 
 		*rebuildFn = [=] {
@@ -1556,6 +1988,102 @@ void ShowSearchPlusBox(
 					return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
 				});
 
+				// Online Now -> Bulk DM handoff strip (strictly online non-bot members)
+				std::vector<UserId> visibleOnlineUids;
+				auto selectedVisibleCount = 0;
+				for (const auto &m : visible) {
+					if (!m.isBot && m.tier == MemberStatusTier::OnlineNow) {
+						visibleOnlineUids.push_back(m.userId);
+						if (st->bulkSelectedIds.find(m.userId.bare) != st->bulkSelectedIds.end()) {
+							++selectedVisibleCount;
+						}
+					}
+				}
+				if (!visibleOnlineUids.empty()) {
+					const auto rawTargetCount = (selectedVisibleCount > 0)
+						? selectedVisibleCount
+						: int(visibleOnlineUids.size());
+					const auto targetCount = std::min(rawTargetCount, 200);
+					const auto allSelected = (selectedVisibleCount == int(visibleOnlineUids.size()));
+					resultsWrap->add(object_ptr<ChipStrip>(
+						resultsWrap,
+						std::vector<ChipStrip::Chip>{
+							{
+								allSelected
+									? Tr(u"Clear Selection"_q, u"إلغاء التحديد"_q)
+									: Tr(u"Select All Online (%1)"_q, u"تحديد كل المتصلين (%1)"_q)
+										.arg(int(visibleOnlineUids.size())),
+								QColor(0x3B, 0x82, 0xF6),
+								allSelected,
+								[=] {
+									if (allSelected) {
+										for (const auto uid : visibleOnlineUids) {
+											st->bulkSelectedIds.erase(uid.bare);
+										}
+									} else {
+										for (const auto uid : visibleOnlineUids) {
+											st->bulkSelectedIds.insert(uid.bare);
+										}
+									}
+									scheduleRebuild();
+								},
+							},
+							{
+								Tr(u"Send to Bulk DM (%1)"_q, u"إرسال جماعي للمتصلين (%1)"_q)
+									.arg(targetCount),
+								QColor(0x22, 0xC5, 0x5E),
+								true,
+								[=] {
+									const auto ss = weakSession.get();
+									const auto cc = weakCtrl.get();
+									if (!ss || !cc) return;
+									const auto nowS = base::unixtime::now();
+									std::vector<OnlineBulkCandidateCore> rawCands;
+									rawCands.reserve(visibleOnlineUids.size());
+									for (const auto uid : visibleOnlineUids) {
+										if (selectedVisibleCount > 0
+											&& st->bulkSelectedIds.find(uid.bare) == st->bulkSelectedIds.end()) {
+											continue;
+										}
+										const auto u = ss->data().userLoaded(uid);
+										if (!u || u->isServiceUser() || u->isSupport()) continue;
+										const auto ls = u->lastseen();
+										rawCands.push_back(OnlineBulkCandidateCore{
+											.userId = uid.bare,
+											.displayName = u->name().toStdString(),
+											.firstName = u->firstName.toStdString(),
+											.username = u->username().toStdString(),
+											.isBot = u->isBot(),
+											.isSelf = u->isSelf(),
+											.isDeleted = u->isInaccessible()
+												|| ((u->flags() & UserDataFlag::Deleted) != UserDataFlag(0)),
+											.isHidden = ls.isHidden(),
+											.isOnline = !ls.isHidden() && ls.isOnline(nowS),
+										});
+									}
+									const auto filteredCands = FilterOnlineBulkCandidates(rawCands, 200);
+									if (filteredCands.empty()) {
+										cc->showToast(Tr(
+											u"No strictly online users available for Bulk DM right now."_q,
+											u"لا يوجد متصلون متاحون للإرسال الجماعي حالياً."_q));
+										return;
+									}
+									std::vector<Ayu::BulkSend::Recipient> recs;
+									recs.reserve(filteredCands.size());
+									for (const auto &fc : filteredCands) {
+										Ayu::BulkSend::Recipient r;
+										r.userId = fc.userId;
+										r.displayName = QString::fromStdString(fc.displayName);
+										r.firstName = QString::fromStdString(fc.firstName);
+										r.username = QString::fromStdString(fc.username);
+										recs.push_back(std::move(r));
+									}
+									Ayu::BulkSend::OpenWithRecipients(cc, std::move(recs), targetTitle);
+								},
+							},
+						}));
+				}
+
 				if (visible.empty()) {
 					const auto emptyMsg = st->syncingLive
 						? Tr(u"Fetching live participant statuses from Telegram..."_q, u"جارٍ جلب حالات الاتصال المباشرة من Telegram..."_q)
@@ -1567,7 +2095,7 @@ void ShowSearchPlusBox(
 				} else {
 					const auto maxCards = std::min<std::size_t>(45, visible.size());
 					for (std::size_t i = 0; i < maxCards; ++i) {
-						addMemberCard(visible[i]);
+						addMemberCard(visible[i], true);
 					}
 				}
 			}
@@ -1760,7 +2288,7 @@ void ShowSearchPlusBox(
 				} else {
 					const auto maxShow = std::min<std::size_t>(50, filtered.size());
 					for (std::size_t i = 0; i < maxShow; ++i) {
-						addMemberCard(filtered[i]);
+						addMemberCard(filtered[i], false);
 					}
 				}
 			}
@@ -1892,7 +2420,7 @@ void ShowSearchPlusBox(
 			}
 		};
 
-		const auto runSearch = [=] {
+		*runSearchFn = [=] {
 			const auto s = weakSession.get();
 			const auto c = weakCtrl.get();
 			if (!s || !c || !weakQuery) return;
@@ -2194,8 +2722,10 @@ void ShowSearchPlusBox(
 		}, box->lifetime());
 
 		queryField->submits(
-		) | rpl::on_next([=] {
-			runSearch();
+		) | rpl::on_next([weakRunSearch] {
+			if (const auto fn = weakRunSearch.lock(); fn && *fn) {
+				(*fn)();
+			}
 		}, box->lifetime());
 
 		if (isGroup) {
@@ -2236,7 +2766,11 @@ void ShowSearchPlusBox(
 
 		box->addButton(
 			rpl::single(Tr(u"Search"_q, u"بحث"_q)),
-			[=] { runSearch(); });
+			[weakRunSearch] {
+				if (const auto fn = weakRunSearch.lock(); fn && *fn) {
+					(*fn)();
+				}
+			});
 		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 	}));
 }

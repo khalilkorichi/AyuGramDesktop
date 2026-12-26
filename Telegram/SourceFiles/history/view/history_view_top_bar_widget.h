@@ -301,6 +301,8 @@ private:
 	int _commonChatAnimX = 0;
 	QRect _unifiedSwitcherRect;
 	bool _unifiedSwitcherHovered = false;
+	QRect _topBarAvatarRect;
+	bool _topBarAvatarHovered = false;
 	mutable Ui::PeerUserpicView _unifiedSwitcherAvatar;
 	mutable Ui::PeerUserpicView _topBarRingUserpic;
 	float64 _titleShownRatio = 1.;

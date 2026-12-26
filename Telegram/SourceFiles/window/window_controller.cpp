@@ -528,7 +528,17 @@ void Controller::openUnifiedChat(long long accountUserId, PeerId peerId) {
 		return;
 	}
 	_pendingUnifiedChat = std::make_pair(accountUserId, peerId);
-	Core::App().domain().maybeActivate(targetAccount);
+	// Defer account activation to next event-loop tick so calling widgets
+	// (e.g. Unified Hub ListWidget::mousePressEvent) unwind safely before
+	// MainWidget & SessionController are destroyed.
+	crl::on_main(this, [this, accountUserId] {
+		if (!_pendingUnifiedChat || _pendingUnifiedChat->first != accountUserId) {
+			return;
+		}
+		if (const auto acc = Ayu::UnifiedHub::Manager::Instance().resolveAccount(accountUserId)) {
+			Core::App().domain().maybeActivate(acc);
+		}
+	});
 }
 
 void Controller::showSettings() {

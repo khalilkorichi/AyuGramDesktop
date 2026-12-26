@@ -7,7 +7,10 @@
 #include "ayu/ui/bulk_send/bulk_send_box.h"
 
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/protection_manager.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/unixtime.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
@@ -461,10 +464,11 @@ private:
 
 } // namespace
 
-void OpenFromSelection(
+void OpenWithRecipients(
 		not_null<Window::SessionController*> controller,
-		const MessageIdsList &ids,
-		Fn<void()> clearSelected) {
+		std::vector<Recipient> recipients,
+		const QString &sourceTitle,
+		Fn<void()> onStarted) {
 	auto &session = controller->session();
 	const auto accountUserId = session.userId().bare;
 
@@ -475,55 +479,79 @@ void OpenFromSelection(
 		alreadySent.insert(static_cast<uint64>(tid));
 	}
 
-	std::vector<Recipient> recipients;
+	std::vector<Recipient> deduped;
+	deduped.reserve(recipients.size());
 	std::unordered_set<uint64> seen;
-
-	for (const auto &fullId : ids) {
-		const auto item = session.data().message(fullId);
-		if (!item) {
+	for (auto &r : recipients) {
+		if (!r.userId || !seen.insert(r.userId).second) {
 			continue;
 		}
-		const auto from = item->from();
-		const auto user = from ? from->asUser() : nullptr;
-		if (!user
-			|| user->isSelf()
-			|| user->isBot()
-			|| user->isInaccessible()
-			|| user->isServiceUser()) {
-			continue;
-		}
-		const auto uid = peerToUser(user->id).bare;
-		if (!seen.insert(uid).second) {
-			continue;
-		}
-		Recipient r;
-		r.userId = uid;
-		r.displayName = user->name();
-		r.firstName = user->firstName;
-		r.username = user->username();
-		r.alreadyMessaged = alreadySent.contains(uid);
-		recipients.push_back(std::move(r));
+		r.alreadyMessaged = r.alreadyMessaged || alreadySent.contains(r.userId);
+		deduped.push_back(std::move(r));
 	}
 
-	if (recipients.empty()) {
-		controller->showToast(
-			u"No valid user accounts found in selected messages."_q);
+	if (deduped.empty()) {
+		controller->showToast(Ayu::UnifiedI18n::Tr(
+			u"No valid user accounts found to message."_q,
+			u"لم يتم العثور على مستخدمين صالحين للمراسلة."_q));
 		return;
 	}
 
-	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		box->setTitle(rpl::single(
-			u"Group Bulk DM (%1 recipients)"_q.arg(int(recipients.size()))));
+	const auto protCfg = Ayu::UnifiedSettings::Store::Instance().protectionFor(accountUserId);
+	const auto protMode = Ayu::AccountHealth::ProtectionManager::Instance().modeFor(accountUserId);
+	const auto freezeRem = Ayu::AccountHealth::ProtectionManager::Instance().freezeRemainingSec(accountUserId);
+	const auto sent24h = Ayu::AccountHealth::ProtectionManager::Instance().coldDmsLast24h(accountUserId);
+	const auto defaultMinDelay = protCfg.coldDmGuardEnabled
+		? std::max(15, protCfg.coldDmCooldownSec)
+		: 15;
+	const auto defaultMaxDelay = defaultMinDelay + 20;
+	const auto weakCtrl = base::make_weak(controller);
+
+	controller->show(Box([=, recipients = std::move(deduped)](not_null<Ui::GenericBox*> box) {
+		const auto titleText = sourceTitle.isEmpty()
+			? Ayu::UnifiedI18n::Tr(
+				u"Group Bulk DM (%1 recipients)"_q,
+				u"إرسال جماعي (%1 مستلم)"_q).arg(int(recipients.size()))
+			: Ayu::UnifiedI18n::Tr(
+				u"Online Bulk DM · %1 (%2)"_q,
+				u"إرسال جماعي للمتصلين · %1 (%2)"_q)
+					.arg(QChar(0x2068) + sourceTitle + QChar(0x2069))
+					.arg(int(recipients.size()));
+		box->setTitle(rpl::single(titleText));
 		box->setWidth(st::boxWideWidth);
 
 		const auto container = box->verticalLayout();
+
+		if (protMode == Ayu::AccountHealth::ProtectionMode::Frozen) {
+			container->add(
+				object_ptr<Ui::FlatLabel>(
+					container,
+					Ayu::UnifiedI18n::Tr(
+						u"⚠ PEER_FLOOD Auto-Freeze active (%1s left). Sending is blocked until unfrozen in Account Health."_q,
+						u"⚠ التجميد التلقائي PEER_FLOOD نشط (متبقي %1ث). سيتم إيقاف الإرسال حتى إلغاء التجميد من لوحة صحة الحساب."_q)
+							.arg(std::max<int64>(1, freezeRem)),
+					st::boxLabel),
+				QMargins(16, 8, 16, 4));
+		} else if (protCfg.coldDmGuardEnabled) {
+			container->add(
+				object_ptr<Ui::FlatLabel>(
+					container,
+					Ayu::UnifiedI18n::Tr(
+						u"🛡 Cold DM Guard active · Today: %1/%2 · Safe min delay: %3s"_q,
+						u"🛡 حارس رسائل الغرباء نشط · اليوم: %1/%2 · أقل فاصل آمن: %3ث"_q)
+							.arg(sent24h)
+							.arg(protCfg.coldDmDailyWarnThreshold)
+							.arg(defaultMinDelay),
+					st::boxLabel),
+				QMargins(16, 8, 16, 2));
+		}
 
 		container->add(
 			object_ptr<Ui::FlatLabel>(
 				container,
 				u"Message text (supports {name}, {first_name}, and Spintax {Hi|Hello|Salam}):"_q,
 				st::boxLabel),
-			QMargins(16, 8, 16, 4));
+			QMargins(16, 6, 16, 4));
 
 		const auto msgField = container->add(
 			object_ptr<Ui::InputField>(
@@ -579,16 +607,16 @@ void OpenFromSelection(
 			object_ptr<Ui::InputField>(
 				container,
 				st::defaultInputField,
-				rpl::single(u"Min delay in seconds (e.g. 15)"_q),
-				u"15"_q),
+				rpl::single(u"Min delay in seconds (e.g. %1)"_q.arg(defaultMinDelay)),
+				QString::number(defaultMinDelay)),
 			QMargins(16, 0, 16, 6));
 
 		const auto maxDelayField = container->add(
 			object_ptr<Ui::InputField>(
 				container,
 				st::defaultInputField,
-				rpl::single(u"Max delay in seconds (e.g. 30)"_q),
-				u"30"_q),
+				rpl::single(u"Max delay in seconds (e.g. %1)"_q.arg(defaultMaxDelay)),
+				QString::number(defaultMaxDelay)),
 			QMargins(16, 0, 16, 8));
 
 		const auto skipPrevCheck = container->add(
@@ -612,7 +640,7 @@ void OpenFromSelection(
 
 		for (auto i = 0; i < int(recipients.size()); ++i) {
 			const auto &r = recipients[i];
-			auto label = r.displayName;
+			auto label = QChar(0x2068) + r.displayName + QChar(0x2069);
 			if (!r.username.isEmpty()) {
 				label += u" (@%1)"_q.arg(r.username);
 			}
@@ -633,9 +661,18 @@ void OpenFromSelection(
 		}
 
 		box->addButton(rpl::single(u"Start Sending"_q), [=] {
+			const auto c = weakCtrl.get();
+			if (!c) return;
+			if (Ayu::AccountHealth::ProtectionManager::Instance().modeFor(accountUserId)
+				== Ayu::AccountHealth::ProtectionMode::Frozen) {
+				c->showToast(Ayu::UnifiedI18n::Tr(
+					u"Blocked by PEER_FLOOD Auto-Freeze. Unfreeze in Account Health first."_q,
+					u"تم الإيقاف بسبب التجميد التلقائي PEER_FLOOD. ألغِ التجميد من صحة الحساب أولاً."_q));
+				return;
+			}
 			const auto text = msgField->getLastText().trimmed();
 			if (text.isEmpty()) {
-				controller->showToast(u"Please write a message first."_q);
+				c->showToast(u"Please write a message first."_q);
 				return;
 			}
 			std::vector<Recipient> chosen;
@@ -645,33 +682,82 @@ void OpenFromSelection(
 				}
 			}
 			if (chosen.empty()) {
-				controller->showToast(u"Select at least one recipient."_q);
+				c->showToast(u"Select at least one recipient."_q);
 				return;
 			}
 			auto okMin = false;
 			auto okMax = false;
-			const auto minSec = std::max(3, minDelayField->getLastText().trimmed().toInt(&okMin));
-			const auto maxSec = std::max(minSec, maxDelayField->getLastText().trimmed().toInt(&okMax));
+			const auto curProt = Ayu::UnifiedSettings::Store::Instance().protectionFor(accountUserId);
+			const auto guardMin = (curProt.coldDmGuardEnabled
+				&& Ayu::AccountHealth::ProtectionManager::Instance().modeFor(accountUserId)
+					== Ayu::AccountHealth::ProtectionMode::Protected)
+				? std::max(3, curProt.coldDmCooldownSec)
+				: 3;
+			const auto parsedMin = minDelayField->getLastText().trimmed().toInt(&okMin);
+			const auto parsedMax = maxDelayField->getLastText().trimmed().toInt(&okMax);
+			const auto minSec = std::max(guardMin, okMin ? parsedMin : defaultMinDelay);
+			const auto maxSec = std::max(minSec, okMax ? parsedMax : defaultMaxDelay);
 
 			Manager::Instance().start(
 				accountUserId,
 				std::move(chosen),
 				text,
-				okMin ? minSec : 15,
-				okMax ? maxSec : 30,
+				minSec,
+				maxSec,
 				skipPrevCheck->checked());
 
-			if (clearSelected) {
-				clearSelected();
+			if (onStarted) {
+				onStarted();
 			}
 			box->closeBox();
-			ShowBulkSendProgressBox(controller);
+			ShowBulkSendProgressBox(c);
 		});
 
 		box->addButton(tr::lng_cancel(), [=] {
 			box->closeBox();
 		});
 	}));
+}
+
+void OpenFromSelection(
+		not_null<Window::SessionController*> controller,
+		const MessageIdsList &ids,
+		Fn<void()> clearSelected) {
+	auto &session = controller->session();
+	std::vector<Recipient> recipients;
+	std::unordered_set<uint64> seen;
+
+	for (const auto &fullId : ids) {
+		const auto item = session.data().message(fullId);
+		if (!item) {
+			continue;
+		}
+		const auto from = item->from();
+		const auto user = from ? from->asUser() : nullptr;
+		if (!user
+			|| user->isSelf()
+			|| user->isBot()
+			|| user->isInaccessible()
+			|| user->isServiceUser()) {
+			continue;
+		}
+		const auto uid = peerToUser(user->id).bare;
+		if (!seen.insert(uid).second) {
+			continue;
+		}
+		Recipient r;
+		r.userId = uid;
+		r.displayName = user->name();
+		r.firstName = user->firstName;
+		r.username = user->username();
+		recipients.push_back(std::move(r));
+	}
+
+	OpenWithRecipients(
+		controller,
+		std::move(recipients),
+		QString(),
+		std::move(clearSelected));
 }
 
 void ShowBulkSendProgressBox(not_null<Window::SessionController*> controller) {

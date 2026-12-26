@@ -6,8 +6,12 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
+#include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "base/basic_types.h"
 #include "data/data_types.h"
+
+#include <QtCore/QString>
+#include <vector>
 
 namespace Window {
 class SessionController;
@@ -19,6 +23,12 @@ void OpenFromSelection(
 	not_null<Window::SessionController*> controller,
 	const MessageIdsList &ids,
 	Fn<void()> clearSelected);
+
+void OpenWithRecipients(
+	not_null<Window::SessionController*> controller,
+	std::vector<Recipient> recipients,
+	const QString &sourceTitle = QString(),
+	Fn<void()> onStarted = nullptr);
 
 void ShowBulkSendProgressBox(not_null<Window::SessionController*> controller);
 

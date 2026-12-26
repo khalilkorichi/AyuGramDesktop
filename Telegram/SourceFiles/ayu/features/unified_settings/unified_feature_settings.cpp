@@ -69,6 +69,12 @@ void Store::syncFastAtomicsLocked() {
 	_avatarRecencyRingSmoothGradientFast.store(_visualAndHub.avatarRecencyRingSmoothGradient, std::memory_order_relaxed);
 	_unifiedInChatAccountSwitcherEnabledFast.store(_visualAndHub.unifiedInChatAccountSwitcherEnabled, std::memory_order_relaxed);
 	_unifiedHubSortNewestFirstFast.store(_visualAndHub.unifiedHubSortNewestFirst, std::memory_order_relaxed);
+	_watchlistLiveToastEnabledFast.store(_activityLog.watchlistLiveToastEnabled, std::memory_order_relaxed);
+	_hasWatchlistUsersFast.store(!_activityLog.watchlistUsers.empty(), std::memory_order_relaxed);
+	_ringVeryRecentMinFast.store(std::clamp(_visualAndHub.ringVeryRecentMin, 1, 120), std::memory_order_relaxed);
+	_ringShortOfflineMinFast.store(std::clamp(_visualAndHub.ringShortOfflineMin, 5, 720), std::memory_order_relaxed);
+	_ringMediumOfflineHoursFast.store(std::clamp(_visualAndHub.ringMediumOfflineHours, 2, 168), std::memory_order_relaxed);
+	_ringVeryLongDaysFast.store(std::clamp(_visualAndHub.ringVeryLongDays, 2, 60), std::memory_order_relaxed);
 }
 
 void Store::loadFromDisk() {
@@ -113,6 +119,21 @@ void Store::loadFromDisk() {
 		_intelligence.contactSelfNameLocalMode = intel.value(u"contactSelfNameLocalMode"_q).toBool(false);
 		_intelligence.roundVideoClientDetectorEnabled = intel.value(u"roundVideoClientDetectorEnabled"_q).toBool(true);
 		_intelligence.roundVideoShowTechnicalDetails = intel.value(u"roundVideoShowTechnicalDetails"_q).toBool(true);
+		_intelligence.savedPresets.clear();
+		for (const auto &pv : intel.value(u"savedPresets"_q).toArray()) {
+			if (!pv.isObject()) continue;
+			const auto po = pv.toObject();
+			const auto query = po.value(u"query"_q).toString().trimmed();
+			if (query.isEmpty()) continue;
+			SavedSearchPreset p;
+			p.id = po.value(u"id"_q).toString().trimmed();
+			p.label = po.value(u"label"_q).toString().trimmed();
+			p.query = query;
+			if (p.label.isEmpty()) p.label = query.left(24);
+			if (p.id.isEmpty()) p.id = u"p_%1"_q.arg(int(_intelligence.savedPresets.size()) + 1);
+			_intelligence.savedPresets.push_back(std::move(p));
+			if (_intelligence.savedPresets.size() >= 30) break;
+		}
 	}
 
 	if (const auto act = root.value(u"activityLog"_q).toObject(); !act.isEmpty()) {
@@ -125,6 +146,8 @@ void Store::loadFromDisk() {
 		_activityLog.trackTyping = act.value(u"trackTyping"_q).toBool(true);
 		_activityLog.trackProfileChanges = act.value(u"trackProfileChanges"_q).toBool(true);
 		_activityLog.trackGroupActivity = act.value(u"trackGroupActivity"_q).toBool(true);
+		_activityLog.watchlistLiveToastEnabled = act.value(u"watchlistLiveToastEnabled"_q).toBool(true);
+		_activityLog.watchlistToastCooldownSec = std::clamp(act.value(u"watchlistToastCooldownSec"_q).toInt(45), 10, 600);
 		_activityLog.retentionDays = std::clamp(act.value(u"retentionDays"_q).toInt(14), 1, 90);
 		_activityLog.maxRows = std::clamp(act.value(u"maxRows"_q).toInt(50000), 1000, 200000);
 		_activityLog.watchlistUsers = FromJsonUint64Set(act.value(u"watchlistUsers"_q).toArray());
@@ -136,6 +159,10 @@ void Store::loadFromDisk() {
 		_visualAndHub.avatarRecencyRingEnabled = vh.value(u"avatarRecencyRingEnabled"_q).toBool(true);
 		_visualAndHub.avatarRecencyRingShowHidden = vh.value(u"avatarRecencyRingShowHidden"_q).toBool(false);
 		_visualAndHub.avatarRecencyRingSmoothGradient = vh.value(u"avatarRecencyRingSmoothGradient"_q).toBool(true);
+		_visualAndHub.ringVeryRecentMin = std::clamp(vh.value(u"ringVeryRecentMin"_q).toInt(15), 1, 120);
+		_visualAndHub.ringShortOfflineMin = std::clamp(vh.value(u"ringShortOfflineMin"_q).toInt(120), 5, 720);
+		_visualAndHub.ringMediumOfflineHours = std::clamp(vh.value(u"ringMediumOfflineHours"_q).toInt(24), 2, 168);
+		_visualAndHub.ringVeryLongDays = std::clamp(vh.value(u"ringVeryLongDays"_q).toInt(7), 2, 60);
 		_visualAndHub.unifiedInChatAccountSwitcherEnabled = vh.value(u"unifiedInChatAccountSwitcherEnabled"_q).toBool(true);
 		_visualAndHub.unifiedHubSortNewestFirst = vh.value(u"unifiedHubSortNewestFirst"_q).toBool(true);
 	}
@@ -190,6 +217,16 @@ void Store::save() {
 		intel[u"contactSelfNameLocalMode"_q] = _intelligence.contactSelfNameLocalMode;
 		intel[u"roundVideoClientDetectorEnabled"_q] = _intelligence.roundVideoClientDetectorEnabled;
 		intel[u"roundVideoShowTechnicalDetails"_q] = _intelligence.roundVideoShowTechnicalDetails;
+		QJsonArray presetArr;
+		for (const auto &p : _intelligence.savedPresets) {
+			if (p.query.trimmed().isEmpty()) continue;
+			QJsonObject po;
+			po[u"id"_q] = p.id;
+			po[u"label"_q] = p.label;
+			po[u"query"_q] = p.query;
+			presetArr.append(po);
+		}
+		intel[u"savedPresets"_q] = presetArr;
 		root[u"intelligence"_q] = intel;
 
 		QJsonObject act;
@@ -199,6 +236,8 @@ void Store::save() {
 		act[u"trackTyping"_q] = _activityLog.trackTyping;
 		act[u"trackProfileChanges"_q] = _activityLog.trackProfileChanges;
 		act[u"trackGroupActivity"_q] = _activityLog.trackGroupActivity;
+		act[u"watchlistLiveToastEnabled"_q] = _activityLog.watchlistLiveToastEnabled;
+		act[u"watchlistToastCooldownSec"_q] = _activityLog.watchlistToastCooldownSec;
 		act[u"retentionDays"_q] = _activityLog.retentionDays;
 		act[u"maxRows"_q] = _activityLog.maxRows;
 		act[u"watchlistUsers"_q] = ToJsonUint64Set(_activityLog.watchlistUsers);
@@ -210,6 +249,10 @@ void Store::save() {
 		vh[u"avatarRecencyRingEnabled"_q] = _visualAndHub.avatarRecencyRingEnabled;
 		vh[u"avatarRecencyRingShowHidden"_q] = _visualAndHub.avatarRecencyRingShowHidden;
 		vh[u"avatarRecencyRingSmoothGradient"_q] = _visualAndHub.avatarRecencyRingSmoothGradient;
+		vh[u"ringVeryRecentMin"_q] = _visualAndHub.ringVeryRecentMin;
+		vh[u"ringShortOfflineMin"_q] = _visualAndHub.ringShortOfflineMin;
+		vh[u"ringMediumOfflineHours"_q] = _visualAndHub.ringMediumOfflineHours;
+		vh[u"ringVeryLongDays"_q] = _visualAndHub.ringVeryLongDays;
 		vh[u"unifiedInChatAccountSwitcherEnabled"_q] = _visualAndHub.unifiedInChatAccountSwitcherEnabled;
 		vh[u"unifiedHubSortNewestFirst"_q] = _visualAndHub.unifiedHubSortNewestFirst;
 		root[u"visualAndHub"_q] = vh;

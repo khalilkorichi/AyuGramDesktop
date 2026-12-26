@@ -167,62 +167,93 @@ struct AccountTelemetry {
 
 class HealthSummaryHeader final : public Ui::RpWidget {
 public:
-	HealthSummaryHeader(QWidget *parent, Fn<void()> onCheckAll)
+	HealthSummaryHeader(
+		QWidget *parent,
+		Fn<void()> onAuditAll,
+		Fn<void()> onCancelAudit)
 	: RpWidget(parent)
-	, _onCheckAll(std::move(onCheckAll)) {
+	, _onAuditAll(std::move(onAuditAll))
+	, _onCancelAudit(std::move(onCancelAudit)) {
 		setMouseTracking(true);
 		resize(width(), 64);
 	}
 
-	void setStats(int total, int clean, int limited, int unchecked, bool checking) {
+	void setStats(
+			int total,
+			int clean,
+			int limited,
+			int unchecked,
+			bool anyChecking,
+			Ayu::AccountHealth::BatchAuditProgress batch) {
 		_total = total;
 		_clean = clean;
 		_limited = limited;
 		_unchecked = unchecked;
-		_checking = checking;
+		_anyChecking = anyChecking;
+		_batch = batch;
+		const auto targetH = _batch.isActive() ? 86 : 64;
+		if (height() != targetH) {
+			resize(width(), targetH);
+		}
 		update();
 	}
 
 protected:
+	int resizeGetHeight(int) override {
+		return _batch.isActive() ? 86 : 64;
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(rect(), st::boxBg);
 
-		// Right-side "Check All (@SpamBot)" pill button
-		p.setFont(st::semiboldFont);
-		const auto btnText = _checking
-			? u"Checking @SpamBot..."_q
-			: u"Check All (@SpamBot)"_q;
-		const auto btnW = std::min(190, st::semiboldFont->width(btnText) + 24);
-		_checkAllRect = QRect(width() - 16 - btnW, 14, btnW, 34);
+		const auto batchActive = _batch.isActive();
 
-		const auto btnBg = _checking
+		// Right-side "Audit All (@SpamBot)" or "Cancel (done/total)" pill button
+		p.setFont(st::semiboldFont);
+		const auto btnText = batchActive
+			? Ayu::UnifiedI18n::Tr(u"Cancel (%1/%2)"_q, u"إلغاء (%1/%2)"_q)
+				.arg(_batch.completed)
+				.arg(_batch.total)
+			: _anyChecking
+			? Ayu::UnifiedI18n::Tr(u"Checking..."_q, u"جارٍ الفحص..."_q)
+			: Ayu::UnifiedI18n::Tr(u"Audit All Accounts"_q, u"فحص كل الحسابات"_q);
+		const auto btnW = std::min(176, st::semiboldFont->width(btnText) + 22);
+		_actionRect = QRect(width() - 16 - btnW, 14, btnW, 34);
+
+		const auto red = QColor(0xEF, 0x44, 0x44);
+		const auto btnBg = batchActive
+			? (_hoverBtn ? red.lighter(110) : red)
+			: _anyChecking
 			? QColor(0x3B, 0x82, 0xF6, 150)
 			: _hoverBtn
 			? st::windowBgActive->c.lighter(110)
 			: st::windowBgActive->c;
 		p.setPen(Qt::NoPen);
 		p.setBrush(btnBg);
-		p.drawRoundedRect(_checkAllRect, 10, 10);
+		p.drawRoundedRect(_actionRect, 10, 10);
 		p.setPen(Qt::white);
-		p.drawText(_checkAllRect, Qt::AlignCenter, btnText);
+		p.drawText(
+			_actionRect,
+			Qt::AlignCenter,
+			st::semiboldFont->elided(btnText, std::max(0, _actionRect.width() - 12)));
 
-		// Left-side compact KPI badges
+		// Left-side instant KPI badges: Clean / Limited / Unchecked
 		struct StatPill {
 			QString text;
 			QColor color;
 		};
 		const std::vector<StatPill> stats = {
-			{ u"Free: %1"_q.arg(_clean), QColor(0x22, 0xC5, 0x5E) },
-			{ u"Limited: %1"_q.arg(_limited), QColor(0xEF, 0x44, 0x44) },
-			{ u"Unchecked: %1"_q.arg(_unchecked), QColor(0x64, 0x74, 0x8B) },
+			{ Ayu::UnifiedI18n::Tr(u"Clean: %1"_q, u"سليم: %1"_q).arg(_clean), QColor(0x22, 0xC5, 0x5E) },
+			{ Ayu::UnifiedI18n::Tr(u"Limited: %1"_q, u"مقيّد: %1"_q).arg(_limited), QColor(0xEF, 0x44, 0x44) },
+			{ Ayu::UnifiedI18n::Tr(u"Unchecked: %1"_q, u"غير مفحوص: %1"_q).arg(_unchecked), QColor(0x64, 0x74, 0x8B) },
 		};
 		p.setFont(st::dialogsDateFont);
 		auto x = 16;
-		const auto maxRight = _checkAllRect.left() - 10;
+		const auto maxRight = _actionRect.left() - 10;
 		for (const auto &s : stats) {
-			const auto w = st::dialogsDateFont->width(s.text) + 16;
+			const auto w = st::dialogsDateFont->width(s.text) + 14;
 			if (x + w > maxRight) {
 				break;
 			}
@@ -235,11 +266,49 @@ protected:
 			x += w + 6;
 		}
 
+		// Live sequential batch audit progress bar + safe jitter status
+		if (batchActive && _batch.total > 0) {
+			const auto barLeft = 16;
+			const auto barW = std::max(40, width() - 32);
+			const auto statusY = 54;
+			const auto phaseText = (_batch.phase == Ayu::AccountHealth::BatchAuditPhase::WaitingJitter)
+				? Ayu::UnifiedI18n::Tr(
+					u"Batch Audit %1/%2 · Safe 3–5s anti-flood delay..."_q,
+					u"فحص جماعي %1/%2 · فاصل أمان 3–5 ثوانٍ..."_q)
+						.arg(_batch.completed)
+						.arg(_batch.total)
+				: Ayu::UnifiedI18n::Tr(
+					u"Batch Audit %1/%2 · Querying @SpamBot..."_q,
+					u"فحص جماعي %1/%2 · جارٍ فحص @SpamBot..."_q)
+						.arg(_batch.completed + 1)
+						.arg(_batch.total);
+			p.setFont(st::dialogsDateFont);
+			p.setPen(st::windowSubTextFg);
+			p.drawText(
+				QRect(barLeft, statusY, barW, 16),
+				Qt::AlignVCenter | Qt::AlignLeft,
+				st::dialogsDateFont->elided(phaseText, barW));
+
+			const auto trackRect = QRect(barLeft, 73, barW, 5);
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::windowBgOver);
+			p.drawRoundedRect(trackRect, 2.5, 2.5);
+
+			const auto frac = std::clamp(
+				static_cast<double>(_batch.completed) / static_cast<double>(_batch.total),
+				0.06,
+				1.0);
+			const auto fillW = std::max(8, static_cast<int>(barW * frac));
+			p.setBrush(st::windowBgActive);
+			p.drawRoundedRect(QRect(barLeft, 73, fillW, 5), 2.5, 2.5);
+		}
+
 		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
 	}
 
 	void mouseMoveEvent(QMouseEvent *e) override {
-		const auto over = !_checking && _checkAllRect.contains(e->pos());
+		const auto clickable = _batch.isActive() || !_anyChecking;
+		const auto over = clickable && _actionRect.contains(e->pos());
 		if (_hoverBtn != over) {
 			_hoverBtn = over;
 			setCursor(over ? style::cur_pointer : style::cur_default);
@@ -256,21 +325,26 @@ protected:
 	}
 
 	void mousePressEvent(QMouseEvent *e) override {
-		if (e->button() == Qt::LeftButton && !_checking && _checkAllRect.contains(e->pos())) {
-			if (_onCheckAll) {
-				_onCheckAll();
-			}
+		if (e->button() != Qt::LeftButton || !_actionRect.contains(e->pos())) {
+			return;
+		}
+		if (_batch.isActive()) {
+			if (_onCancelAudit) _onCancelAudit();
+		} else if (!_anyChecking) {
+			if (_onAuditAll) _onAuditAll();
 		}
 	}
 
 private:
-	Fn<void()> _onCheckAll;
-	QRect _checkAllRect;
+	Fn<void()> _onAuditAll;
+	Fn<void()> _onCancelAudit;
+	QRect _actionRect;
 	int _total = 0;
 	int _clean = 0;
 	int _limited = 0;
 	int _unchecked = 0;
-	bool _checking = false;
+	bool _anyChecking = false;
+	Ayu::AccountHealth::BatchAuditProgress _batch;
 	bool _hoverBtn = false;
 
 };
@@ -1181,19 +1255,29 @@ void ShowSingleAccountHealthBox(
 }
 
 void ShowAccountHealthBox(not_null<Window::SessionController*> controller) {
+	const auto weakCtrl = base::make_weak(controller);
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		box->setTitle(rpl::single(u"Account Health Dashboard (@SpamBot)"_q));
-		box->setWidth(st::boxWideWidth);
+		box->setTitle(rpl::single(Ayu::UnifiedI18n::Tr(
+			u"Account Health Dashboard (@SpamBot)"_q,
+			u"لوحة صحة الحسابات (@SpamBot)"_q)));
+		box->setWidth(460);
 
 		const auto header = box->setPinnedToTopContent(
-			object_ptr<HealthSummaryHeader>(box, [] {
-				SpamBotChecker::Instance().checkAllAccounts();
-			}));
+			object_ptr<HealthSummaryHeader>(
+				box,
+				[] { SpamBotChecker::Instance().startBatchAudit(); },
+				[] { SpamBotChecker::Instance().cancelBatchAudit(); }));
 
 		const auto listWrap = box->verticalLayout()->add(
 			object_ptr<Ui::VerticalLayout>(box));
 
+		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
+		const auto rebuildPending = box->lifetime().make_state<bool>(false);
+
 		const auto rebuild = [=] {
+			if (!weakBox) {
+				return;
+			}
 			listWrap->clear();
 			const auto accounts = Core::App().domain().orderedAccounts();
 			auto total = 0;
@@ -1209,7 +1293,7 @@ void ShowAccountHealthBox(not_null<Window::SessionController*> controller) {
 				const auto uid = session->userId().bare;
 				const auto info = CollectAccountTelemetry(session);
 				++total;
-				if (info.health.status == SpamStatus::Clean) {
+				if (info.health.status == SpamStatus::Clean && !info.peerFlood) {
 					++clean;
 				} else if (info.health.status == SpamStatus::LimitedTemp
 					|| info.health.status == SpamStatus::LimitedPermanent
@@ -1223,7 +1307,11 @@ void ShowAccountHealthBox(not_null<Window::SessionController*> controller) {
 					listWrap,
 					info,
 					[=] { SpamBotChecker::Instance().checkAccount(uid); },
-					[=] { ShowSingleAccountHealthBox(controller, uid); }));
+					[=] {
+						if (const auto c = weakCtrl.get()) {
+							ShowSingleAccountHealthBox(c, uid);
+						}
+					}));
 			}
 
 			header->setStats(
@@ -1231,13 +1319,33 @@ void ShowAccountHealthBox(not_null<Window::SessionController*> controller) {
 				clean,
 				limited,
 				unchecked,
-				SpamBotChecker::Instance().isAnyChecking());
+				SpamBotChecker::Instance().isAnyChecking(),
+				SpamBotChecker::Instance().batchAuditProgress());
 			listWrap->resizeToWidth(box->width());
+		};
+
+		const auto scheduleRebuild = [=] {
+			if (*rebuildPending) {
+				return;
+			}
+			*rebuildPending = true;
+			crl::on_main([=] {
+				if (!weakBox) {
+					return;
+				}
+				*rebuildPending = false;
+				rebuild();
+			});
 		};
 
 		SpamBotChecker::Instance().changes(
 		) | rpl::on_next([=] {
-			rebuild();
+			scheduleRebuild();
+		}, box->lifetime());
+
+		Ayu::AccountHealth::ProtectionManager::Instance().changes(
+		) | rpl::on_next([=] {
+			scheduleRebuild();
 		}, box->lifetime());
 
 		rebuild();

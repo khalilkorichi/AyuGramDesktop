@@ -74,6 +74,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 
 #include "styles/style_chat.h" // popupMenuExpandedSeparator
+#include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 #include "styles/style_wallet.h"
@@ -88,7 +89,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/activity_log/activity_timeline_box.h"
+#include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "ayu/features/intelligence/advanced_search_box.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
@@ -983,60 +987,92 @@ void MainMenu::setupMenu() {
 		}, streamerModeToggle->lifetime());
 	}
 
-	// AyuGram Unified power tools in drawer
+	// AyuGram Unified Suite — organized titled section with live status badges
 	{
 		const auto session = &controller->session();
 		const auto uid = session->userId().bare;
 
-		const auto stayOnlineToggle = addAction(
-			rpl::single(u"Stay Online"_q),
-			{ &st::menuIconProfile }
-		)->toggleOn(AyuSettings::stayOnline(session).enabledValue());
+		_menu->add(
+			object_ptr<Ui::PlainShadow>(_menu),
+			{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
 
-		stayOnlineToggle->toggledChanges(
-		) | rpl::filter([=](bool enabled) {
-			return enabled != AyuSettings::stayOnline(uid).enabled();
-		}) | rpl::on_next([=](bool enabled) {
-			AyuSettings::setStayOnlineEnabled(uid, enabled);
-		}, stayOnlineToggle->lifetime());
+		_menu->add(
+			object_ptr<Ui::FlatLabel>(
+				_menu,
+				Ayu::UnifiedI18n::Tr(u"Unified Suite"_q, u"حزمة Unified Suite"_q),
+				st::defaultSubsectionTitle),
+			{ st::mainMenuCoverNameLeft, 4, 16, 4 });
 
-		const auto blurToggle = addAction(
-			rpl::single(u"Blur Notifications"_q),
-			{ &st::menuIconNotifications }
-		)->toggleOn(settings.notificationBlurEnabledValue());
+		// Live Account Health badge: Clean/Limited summary across logged-in accounts
+		const auto computeHealthBadge = []() -> QString {
+			if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
+				return QString();
+			}
+			auto total = 0;
+			auto clean = 0;
+			auto limited = 0;
+			auto &checker = Ayu::AccountHealth::SpamBotChecker::Instance();
+			auto &prot = Ayu::AccountHealth::ProtectionManager::Instance();
+			auto &bulk = Ayu::BulkSend::Manager::Instance();
+			for (const auto &acc : Core::App().domain().orderedAccounts()) {
+				const auto s = acc->maybeSession();
+				if (!s) continue;
+				++total;
+				const auto id = s->userId().bare;
+				const auto info = checker.healthFor(id);
+				const auto flooded = bulk.hadPeerFlood(id) || prot.hasPeerFloodFlag(id);
+				if (info.status == Ayu::AccountHealth::SpamStatus::Clean && !flooded) {
+					++clean;
+				} else if (info.status == Ayu::AccountHealth::SpamStatus::LimitedTemp
+					|| info.status == Ayu::AccountHealth::SpamStatus::LimitedPermanent
+					|| flooded) {
+					++limited;
+				}
+			}
+			if (total <= 0) return QString();
+			if (limited > 0) {
+				return u"%1 !"_q.arg(limited);
+			}
+			if (clean > 0) {
+				return u"%1/%2 ✓"_q.arg(clean).arg(total);
+			}
+			return QString();
+		};
+		auto healthBadge = rpl::merge(
+			rpl::single(rpl::empty),
+			Ayu::AccountHealth::SpamBotChecker::Instance().changes(),
+			Ayu::AccountHealth::ProtectionManager::Instance().changes(),
+			Core::App().domain().accountsChanges()
+		) | rpl::map(computeHealthBadge) | rpl::distinct_until_changed();
 
-		blurToggle->toggledChanges(
-		) | rpl::filter([](bool enabled) {
-			return enabled != AyuSettings::getInstance().notificationBlurEnabled();
-		}) | rpl::on_next([](bool enabled) {
-			AyuSettings::getInstance().setNotificationBlurEnabled(enabled);
-		}, blurToggle->lifetime());
-
-		addAction(
-			rpl::single(u"Quick Replies"_q),
-			{ &st::menuIconEdit }
-		)->setClickedCallback([=] {
-			Ayu::PowerTools::ShowQuickRepliesBox(controller);
-		});
-
-		addAction(
-			rpl::single(u"Account Health"_q),
+		AddButtonWithLabel(
+			_menu,
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Account Health"_q, u"صحة الحسابات"_q)),
+			std::move(healthBadge),
+			st::mainMenuButton,
 			{ &st::menuIconSettings }
 		)->setClickedCallback([=] {
 			Ayu::PowerTools::ShowAccountHealthBox(controller);
 		});
 
-		auto bulkText = Ayu::BulkSend::Manager::Instance().statusValue(
-		) | rpl::map([](const Ayu::BulkSend::StatusSnapshot &s) {
+		// Live Bulk DM Tracker badge (active progress or paused state)
+		auto bulkBadge = Ayu::BulkSend::Manager::Instance().statusValue(
+		) | rpl::map([](const Ayu::BulkSend::StatusSnapshot &s) -> QString {
 			if (s.total > 0 && (s.state == Ayu::BulkSend::JobState::Running
-				|| s.state == Ayu::BulkSend::JobState::Paused
 				|| s.state == Ayu::BulkSend::JobState::FloodWait)) {
-				return u"Bulk DM (%1/%2)"_q.arg(s.sent).arg(s.total);
+				return u"%1/%2"_q.arg(s.sent).arg(s.total);
 			}
-			return u"Bulk DM Tracker"_q;
-		});
-		addAction(
-			std::move(bulkText),
+			if (s.total > 0 && s.state == Ayu::BulkSend::JobState::Paused) {
+				return u"⏸ %1/%2"_q.arg(s.sent).arg(s.total);
+			}
+			return QString();
+		}) | rpl::distinct_until_changed();
+
+		AddButtonWithLabel(
+			_menu,
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Bulk DM Tracker"_q, u"متتبّع الإرسال الجماعي"_q)),
+			std::move(bulkBadge),
+			st::mainMenuButton,
 			{ &st::menuIconAddToFolder }
 		)->setClickedCallback([=] {
 			Ayu::BulkSend::ShowBulkSendProgressBox(controller);
@@ -1051,19 +1087,62 @@ void MainMenu::setupMenu() {
 			Ayu::Intelligence::ShowSearchPlusBox(controller, nullptr);
 		});
 
-		addAction(
+		// Live Contacts Activity Log badge (today's event count — zero main-thread DB query!)
+		auto activityBadge = Ayu::ActivityLog::ContactsActivityTracker::Instance()
+			.todayEventsCountValue()
+		| rpl::map([](int count) -> QString {
+			return (count > 0)
+				? Lang::FormatCountToShort(count).string
+				: QString();
+		}) | rpl::distinct_until_changed();
+
+		AddButtonWithLabel(
+			_menu,
 			rpl::single(Ayu::UnifiedI18n::Tr(
 				u"Contacts Activity Log"_q,
 				u"سجل نشاط جهات الاتصال"_q)),
+			std::move(activityBadge),
+			st::mainMenuButton,
 			{ &st::menuIconStats }
 		)->setClickedCallback([=] {
 			Ayu::ActivityLog::ShowActivityTimelineBox(controller, 0);
 		});
 
 		addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Quick Replies"_q, u"الردود السريعة"_q)),
+			{ &st::menuIconEdit }
+		)->setClickedCallback([=] {
+			Ayu::PowerTools::ShowQuickRepliesBox(controller);
+		});
+
+		const auto stayOnlineToggle = addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Stay Online"_q, u"البقاء متصلاً"_q)),
+			{ &st::menuIconProfile }
+		)->toggleOn(AyuSettings::stayOnline(session).enabledValue());
+
+		stayOnlineToggle->toggledChanges(
+		) | rpl::filter([=](bool enabled) {
+			return enabled != AyuSettings::stayOnline(uid).enabled();
+		}) | rpl::on_next([=](bool enabled) {
+			AyuSettings::setStayOnlineEnabled(uid, enabled);
+		}, stayOnlineToggle->lifetime());
+
+		const auto blurToggle = addAction(
+			rpl::single(Ayu::UnifiedI18n::Tr(u"Blur Notifications"_q, u"تضبيب الإشعارات"_q)),
+			{ &st::menuIconNotifications }
+		)->toggleOn(settings.notificationBlurEnabledValue());
+
+		blurToggle->toggledChanges(
+		) | rpl::filter([](bool enabled) {
+			return enabled != AyuSettings::getInstance().notificationBlurEnabled();
+		}) | rpl::on_next([](bool enabled) {
+			AyuSettings::getInstance().setNotificationBlurEnabled(enabled);
+		}, blurToggle->lifetime());
+
+		addAction(
 			rpl::single(Ayu::UnifiedI18n::Tr(
 				u"Unified Tools Settings"_q,
-				u"إعدادات أدوات الذكاء والحماية"_q)),
+				u"إعدادات حزمة Unified"_q)),
 			{ &st::menuIconManage }
 		)->setClickedCallback([=] {
 			Ayu::ActivityLog::ShowUnifiedToolsSettingsBox(controller);

@@ -55,6 +55,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/file_utilities.h"
 #include "core/shortcuts.h"
 #include "core/ui_integration.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
 #include "data/components/gift_auctions.h"
 #include "data/components/recent_peers.h"
 #include "data/stickers/data_custom_emoji.h"
@@ -1564,11 +1566,37 @@ void SessionNavigation::showThread(
 void SessionNavigation::showPeerInfo(
 		not_null<PeerData*> peer,
 		const SectionShow &params) {
-	//if (Adaptive::ThreeColumn()
-	//	&& !Core::App().settings().thirdSectionInfoEnabled()) {
-	//	Core::App().settings().setThirdSectionInfoEnabled(true);
-	//	Core::App().saveSettingsDelayed();
-	//}
+	if (&peer->session() != _session.get()) {
+		const auto peerId = peer->id;
+		const auto targetAccountId = peer->session().userId().bare;
+		const auto win = &parentController()->window();
+		crl::on_main(win, [win, targetAccountId, peerId, params] {
+			Main::Account *targetAccount = nullptr;
+			if (Core::IsAppLaunched() && Core::App().domain().started()) {
+				for (const auto &[idx, acc] : Core::App().domain().accounts()) {
+					if (const auto s = acc->maybeSession(); s && s->userId().bare == targetAccountId) {
+						targetAccount = acc.get();
+						break;
+					}
+				}
+			}
+			if (!targetAccount) {
+				return;
+			}
+			win->invokeForSessionController(
+				targetAccount,
+				nullptr,
+				[targetAccountId, peerId, params](not_null<SessionController*> ctrl) {
+					if (ctrl->session().userId().bare != targetAccountId) {
+						return;
+					}
+					if (const auto p = ctrl->session().data().peerLoaded(peerId)) {
+						ctrl->showPeerInfo(p, params);
+					}
+				});
+		});
+		return;
+	}
 	showSection(std::make_shared<Info::Memento>(peer), params);
 }
 

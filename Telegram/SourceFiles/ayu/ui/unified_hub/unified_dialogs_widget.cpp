@@ -68,7 +68,8 @@ constexpr auto kRowHeight = 66;
 constexpr auto kPhotoSize = 46;
 constexpr auto kRowPaddingX = 10;
 constexpr auto kFilterBarHeight = 36;
-constexpr auto kRefreshInterval = crl::time(4000);
+constexpr auto kRingRepaintInterval = crl::time(60000);
+constexpr auto kOnlineDebounceInterval = crl::time(250);
 
 [[nodiscard]] QString FormatShortTime(TimeId date) {
 	if (!date) {
@@ -158,7 +159,10 @@ public:
 			ShowUnifiedHubBox(_controller);
 		});
 		_close->setClickedCallback([=] {
-			_controller->window().setUnifiedHubMode(false);
+			const auto win = &_controller->window();
+			crl::on_main(win, [win] {
+				win->setUnifiedHubMode(false);
+			});
 		});
 		syncMenuVisibility();
 	}
@@ -826,8 +830,143 @@ public:
 		if (_hovered >= int(_rows.size())) {
 			_hovered = -1;
 		}
+		syncActiveRowIndexLocked();
 		updateLayoutHeight();
 		update();
+	}
+
+	void syncActiveChat() {
+		const auto oldIdx = _activeRowIndex;
+		syncActiveRowIndexLocked();
+		if (oldIdx != _activeRowIndex) {
+			updateRow(oldIdx);
+			updateRow(_activeRowIndex);
+		}
+	}
+
+	// Instant (<16ms) in-place activity update on message send/receive — zero full rebuild!
+	bool onPeerActivity(ID accId, PeerId peerId) {
+		auto &manager = Manager::Instance();
+		auto anyChanged = false;
+		auto anyDateChanged = false;
+		std::vector<int> touchedIndices;
+
+		for (auto i = 0; i < int(_rows.size()); ++i) {
+			auto &row = _rows[i];
+			if (row.peerId != peerId
+				|| (row.activeUserId != accId && row.originUserId != accId)) {
+				continue;
+			}
+			auto history = manager.resolveHistory(row.activeUserId, row.peerId);
+			if (!history && row.isSwitched) {
+				history = manager.resolveHistory(row.originUserId, row.peerId);
+			}
+			if (!history) {
+				continue;
+			}
+
+			QString preview;
+			TimeId lastDate = row.lastDate;
+			const auto unread = std::max(0, history->unreadCount());
+			if (const auto last = history->chatListMessage()) {
+				preview = last->notificationText().text;
+				preview.replace('\n', ' ');
+				lastDate = last->date();
+			}
+			const auto timeText = FormatShortTime(lastDate);
+			const auto changed = (row.lastDate != lastDate)
+				|| (row.unreadCount != unread)
+				|| (row.preview != preview)
+				|| (row.timeText != timeText);
+			if (!changed) {
+				continue;
+			}
+			if (row.lastDate != lastDate) {
+				anyDateChanged = true;
+			}
+			row.lastDate = lastDate;
+			row.unreadCount = unread;
+			row.preview = preview;
+			row.timeText = timeText;
+			anyChanged = true;
+			touchedIndices.push_back(i);
+		}
+		if (!anyChanged) {
+			return false;
+		}
+
+		const auto sortNewest = Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast();
+		if (sortNewest && anyDateChanged && _rows.size() > 1) {
+			std::vector<std::pair<ID, PeerId>> beforeOrder;
+			beforeOrder.reserve(_rows.size());
+			for (const auto &r : _rows) {
+				beforeOrder.emplace_back(r.originUserId, r.peerId);
+			}
+			std::stable_sort(_rows.begin(), _rows.end(), [](
+					const Row &a,
+					const Row &b) {
+				if (a.pinned != b.pinned) {
+					return a.pinned > b.pinned;
+				}
+				if (a.lastDate != b.lastDate) {
+					return a.lastDate > b.lastDate;
+				}
+				return a.pinnedOrder < b.pinnedOrder;
+			});
+			syncActiveRowIndexLocked();
+			if (underMouse()) {
+				_hovered = rowAt(mapFromGlobal(QCursor::pos()).y());
+			}
+			auto lo = int(_rows.size());
+			auto hi = -1;
+			for (auto i = 0; i < int(_rows.size()); ++i) {
+				if (beforeOrder[i].first != _rows[i].originUserId
+					|| beforeOrder[i].second != _rows[i].peerId) {
+					lo = std::min(lo, i);
+					hi = std::max(hi, i);
+				}
+			}
+			for (const auto idx : touchedIndices) {
+				lo = std::min(lo, idx);
+				hi = std::max(hi, idx);
+			}
+			if (hi >= lo) {
+				update(0, lo * kRowHeight, width(), (hi - lo + 1) * kRowHeight);
+			}
+		} else {
+			for (const auto idx : touchedIndices) {
+				updateRow(idx);
+			}
+		}
+		return true;
+	}
+
+	void refreshLiveBadgesInPlace() {
+		auto &manager = Manager::Instance();
+		const auto nowSec = base::unixtime::now();
+		for (auto i = 0; i < int(_rows.size()); ++i) {
+			auto &row = _rows[i];
+			auto peer = manager.resolvePeer(row.activeUserId, row.peerId);
+			if (!peer && row.isSwitched) {
+				peer = manager.resolvePeer(row.originUserId, row.peerId);
+			}
+			const auto u = peer ? peer->asUser() : nullptr;
+			const auto isOnline = u
+				&& !u->isBot()
+				&& !u->isSelf()
+				&& !u->lastseen().isHidden()
+				&& u->lastseen().isOnline(nowSec);
+			auto history = manager.resolveHistory(row.activeUserId, row.peerId);
+			if (!history && row.isSwitched) {
+				history = manager.resolveHistory(row.originUserId, row.peerId);
+			}
+			const auto unread = history ? std::max(0, history->unreadCount()) : row.unreadCount;
+			if (row.isOnline != isOnline || row.unreadCount != unread) {
+				row.isOnline = isOnline;
+				row.unreadCount = unread;
+				updateRow(i);
+			}
+		}
 	}
 
 protected:
@@ -860,10 +999,6 @@ protected:
 		}
 
 		auto &manager = Manager::Instance();
-		const auto activeUserId = static_cast<ID>(
-			_controller->session().userId().bare);
-		const auto activePeer = _controller->activeChatCurrent().peer();
-		const auto activePeerId = activePeer ? activePeer->id : PeerId(0);
 
 		for (auto i = 0; i < int(_rows.size()); ++i) {
 			const auto y = i * kRowHeight;
@@ -872,8 +1007,7 @@ protected:
 				continue;
 			}
 			auto &row = _rows[i];
-			const auto isActive = (row.activeUserId == activeUserId
-				&& row.peerId == activePeerId);
+			const auto isActive = (i == _activeRowIndex);
 			const auto isHovered = (i == _hovered);
 
 			if (isActive) {
@@ -932,27 +1066,17 @@ protected:
 					row.title.left(1).toUpper());
 			}
 
-			// Live green online dot on top-right of avatar
+			// Genuine live green online dot on bottom-right of avatar (account dot removed)
 			if (row.isOnline) {
 				const auto onSize = 11;
 				const auto onX = photoX + kPhotoSize - onSize + 2;
-				const auto onY = photoY - 1;
+				const auto onY = photoY + kPhotoSize - onSize + 2;
 				p.setPen(QPen(
 					isActive ? st::dialogsBgActive->c : st::windowBg->c,
 					2.0));
 				p.setBrush(QColor(0x22, 0xC5, 0x5E));
 				p.drawEllipse(onX, onY, onSize, onSize);
 			}
-
-			// Account color dot on bottom-right of avatar
-			const auto dotSize = 11;
-			const auto dotX = photoX + kPhotoSize - dotSize + 2;
-			const auto dotY = photoY + kPhotoSize - dotSize + 2;
-			p.setPen(QPen(
-				isActive ? st::dialogsBgActive->c : st::windowBg->c,
-				2.0));
-			p.setBrush(row.accountColor);
-			p.drawEllipse(dotX, dotY, dotSize, dotSize);
 
 			const auto contentLeft = photoX + kPhotoSize + 10;
 			const auto contentRight = width() - kRowPaddingX;
@@ -1073,17 +1197,20 @@ protected:
 	void mouseMoveEvent(QMouseEvent *e) override {
 		const auto idx = rowAt(e->pos().y());
 		if (_hovered != idx) {
+			const auto prev = _hovered;
 			_hovered = idx;
 			setCursor(_hovered >= 0 ? style::cur_pointer : style::cur_default);
-			update();
+			updateRow(prev);
+			updateRow(_hovered);
 		}
 	}
 
 	void leaveEventHook(QEvent *e) override {
 		if (_hovered >= 0) {
+			const auto prev = _hovered;
 			_hovered = -1;
 			setCursor(style::cur_default);
-			update();
+			updateRow(prev);
 		}
 	}
 
@@ -1098,8 +1225,15 @@ protected:
 		if (_onBeforeOpenChat) {
 			_onBeforeOpenChat();
 		}
-		const auto &row = _rows[idx];
-		_controller->window().openUnifiedChat(row.activeUserId, row.peerId);
+		const auto prevActive = _activeRowIndex;
+		_activeRowIndex = idx;
+		if (prevActive != _activeRowIndex) {
+			updateRow(prevActive);
+			updateRow(_activeRowIndex);
+		}
+		const auto activeUid = _rows[idx].activeUserId;
+		const auto peerId = _rows[idx].peerId;
+		_controller->window().openUnifiedChat(activeUid, peerId);
 	}
 
 	void contextMenuEvent(QContextMenuEvent *e) override {
@@ -1204,10 +1338,13 @@ protected:
 			}, &st::menuIconUnpin);
 		}
 		addAction(u"Switch to %1"_q.arg(accountName), [=] {
-			_controller->window().setUnifiedHubMode(false);
-			if (const auto account = Manager::Instance().resolveAccount(activeUserId)) {
-				Core::App().domain().maybeActivate(account);
-			}
+			const auto win = &_controller->window();
+			crl::on_main(win, [win, activeUserId] {
+				win->setUnifiedHubMode(false);
+				if (const auto account = Manager::Instance().resolveAccount(activeUserId)) {
+					Core::App().domain().maybeActivate(account);
+				}
+			});
 		}, &st::menuIconSettings);
 		addAction({
 			.text = u"Remove from Unified Hub"_q,
@@ -1251,6 +1388,30 @@ private:
 		return (idx >= 0 && idx < int(_rows.size())) ? idx : -1;
 	}
 
+	void updateRow(int idx) {
+		if (idx >= 0 && idx < int(_rows.size())) {
+			update(0, idx * kRowHeight, width(), kRowHeight);
+		}
+	}
+
+	void syncActiveRowIndexLocked() {
+		const auto activeUserId = static_cast<ID>(
+			_controller->session().userId().bare);
+		const auto activePeer = _controller->activeChatCurrent().peer();
+		const auto activePeerId = activePeer ? activePeer->id : PeerId(0);
+		_activeRowIndex = -1;
+		if (!activePeerId) {
+			return;
+		}
+		for (auto i = 0; i < int(_rows.size()); ++i) {
+			if (_rows[i].activeUserId == activeUserId
+				&& _rows[i].peerId == activePeerId) {
+				_activeRowIndex = i;
+				return;
+			}
+		}
+	}
+
 	void updateLayoutHeight() {
 		const auto noEntriesAtAll = Manager::Instance().entries().empty();
 		const auto showAdd = _rows.empty() && noEntriesAtAll;
@@ -1290,6 +1451,7 @@ private:
 	QString _filterCategory;
 	QString _query;
 	int _hovered = -1;
+	int _activeRowIndex = -1;
 
 };
 
@@ -1324,10 +1486,14 @@ SectionWidget::SectionWidget(
 			_search->setText(QString());
 			_accountFilter->resetToAll();
 		})))
-, _refreshTimer([=] {
-	if (isVisible()) {
-		refreshAll();
+, _ringRepaintTimer([=] {
+	if (isVisible()
+		&& Ayu::UnifiedSettings::Store::Instance().isAvatarRecencyRingEnabledFast()) {
+		_list->update();
 	}
+})
+, _onlineDebounceTimer([=] {
+	onOnlineStatusDebounced();
 }) {
 	// Restore UI state seamlessly across account switches (prevents scroll-to-top jump!)
 	const auto saved = Manager::Instance().uiState();
@@ -1384,6 +1550,26 @@ SectionWidget::SectionWidget(
 		refreshAll();
 	}, lifetime());
 
+	Manager::Instance().activityUpdates(
+	) | rpl::on_next([=](std::pair<ID, PeerId> updateInfo) {
+		if (_list->onPeerActivity(updateInfo.first, updateInfo.second)) {
+			updateSubtitle();
+		}
+	}, lifetime());
+
+	Manager::Instance().unreadBadgeUpdates(
+	) | rpl::on_next([=] {
+		if (isVisible()) {
+			_list->refreshLiveBadgesInPlace();
+			updateSubtitle();
+			const auto oldFilterH = _accountFilter->desiredHeight();
+			_accountFilter->rebuild();
+			if (_accountFilter->desiredHeight() != oldFilterH) {
+				updateControlsGeometry();
+			}
+		}
+	}, lifetime());
+
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().changes(
 	) | rpl::on_next([=] {
 		refreshAll();
@@ -1391,22 +1577,27 @@ SectionWidget::SectionWidget(
 
 	controller->activeChatChanges(
 	) | rpl::on_next([=] {
-		_list->update();
+		_list->syncActiveChat();
 	}, lifetime());
 
-	// Live online status updates for active session
+	// Filtered & debounced live online status updates (O(1) tracked-peer gate — zero rebuild storm!)
 	controller->session().changes().peerUpdates(
 		Data::PeerUpdate::Flag::OnlineStatus
-	) | rpl::on_next([=] {
-		if (isVisible()) {
-			refreshAll();
+	) | rpl::on_next([=](const Data::PeerUpdate &upd) {
+		if (!isVisible()
+			|| !upd.peer
+			|| !Manager::Instance().isPeerTracked(upd.peer->id)) {
+			return;
+		}
+		if (!_onlineDebounceTimer.isActive()) {
+			_onlineDebounceTimer.callOnce(kOnlineDebounceInterval);
 		}
 	}, lifetime());
 
 	refreshAll();
 	// Fetch fresh server online statuses for unified contacts across all accounts (30s TTL)
 	Manager::Instance().refreshOnlineStatuses(false);
-	_refreshTimer.callEach(kRefreshInterval);
+	_ringRepaintTimer.callEach(kRingRepaintInterval);
 
 	// Restore scroll position after initial layout settles
 	const auto targetScroll = saved.scrollTop;
@@ -1513,11 +1704,7 @@ void SectionWidget::updateControlsGeometry() {
 	}
 }
 
-void SectionWidget::refreshAll() {
-	const auto savedScroll = _restoringState
-		? Manager::Instance().uiState().scrollTop
-		: _scroll->scrollTop();
-
+void SectionWidget::updateSubtitle() {
 	auto &manager = Manager::Instance();
 	const auto count = int(manager.entries().size());
 	const auto unread = manager.totalUnreadCount();
@@ -1532,6 +1719,31 @@ void SectionWidget::refreshAll() {
 		parts.append(u"%1 unread"_q.arg(Lang::FormatCountToShort(unread).string));
 	}
 	_topBar->setSubtitle(parts.join(u" · "_q));
+}
+
+void SectionWidget::onOnlineStatusDebounced() {
+	if (!isVisible()) {
+		return;
+	}
+	if (_accountFilter->selectedCategory() == u"__online__"_q) {
+		refreshAll();
+		return;
+	}
+	_list->refreshLiveBadgesInPlace();
+	updateSubtitle();
+	const auto oldFilterH = _accountFilter->desiredHeight();
+	_accountFilter->rebuild();
+	if (_accountFilter->desiredHeight() != oldFilterH) {
+		updateControlsGeometry();
+	}
+}
+
+void SectionWidget::refreshAll() {
+	const auto savedScroll = _restoringState
+		? Manager::Instance().uiState().scrollTop
+		: _scroll->scrollTop();
+
+	updateSubtitle();
 
 	const auto oldFilterH = _accountFilter->desiredHeight();
 	_accountFilter->rebuild();

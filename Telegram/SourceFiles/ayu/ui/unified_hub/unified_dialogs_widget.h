@@ -60,7 +60,9 @@ private:
 	class ListWidget;
 
 	void updateControlsGeometry();
+	void updateSubtitle();
 	void refreshAll();
+	void onOnlineStatusDebounced();
 	void saveUiState() const;
 
 	const object_ptr<TopBar> _topBar;
@@ -69,7 +71,8 @@ private:
 	const object_ptr<AccountFilterBar> _accountFilter;
 	const object_ptr<Ui::ScrollArea> _scroll;
 	not_null<ListWidget*> _list;
-	base::Timer _refreshTimer;
+	base::Timer _ringRepaintTimer;
+	base::Timer _onlineDebounceTimer;
 	bool _restoringState = false;
 
 };

@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Ayu::UnifiedSettings {
 
@@ -40,11 +41,19 @@ struct ActivityLogSettings {
 	bool trackTyping = true;
 	bool trackProfileChanges = true;
 	bool trackGroupActivity = true;
+	bool watchlistLiveToastEnabled = true;
+	int watchlistToastCooldownSec = 45;
 	int retentionDays = 14; // 7 / 14 / 30
 	int maxRows = 50000;
 	std::unordered_set<uint64_t> watchlistUsers;
 	std::unordered_set<uint64_t> excludedUsers;
 	std::unordered_set<uint64_t> excludedAccounts;
+};
+
+struct SavedSearchPreset {
+	QString id;
+	QString label;
+	QString query;
 };
 
 struct IntelligenceSettings {
@@ -56,12 +65,17 @@ struct IntelligenceSettings {
 	bool contactSelfNameLocalMode = false;
 	bool roundVideoClientDetectorEnabled = true;
 	bool roundVideoShowTechnicalDetails = true;
+	std::vector<SavedSearchPreset> savedPresets;
 };
 
 struct VisualAndHubSettings {
 	bool avatarRecencyRingEnabled = true;
 	bool avatarRecencyRingShowHidden = false;
 	bool avatarRecencyRingSmoothGradient = true;
+	int ringVeryRecentMin = 15;       // < 15m -> Lime
+	int ringShortOfflineMin = 120;    // 15m - 2h -> Amber
+	int ringMediumOfflineHours = 24;  // 2h - 24h -> Orange
+	int ringVeryLongDays = 7;         // > 7d -> Deep Red
 	bool unifiedInChatAccountSwitcherEnabled = true;
 	bool unifiedHubSortNewestFirst = true;
 };
@@ -103,6 +117,24 @@ public:
 	}
 	[[nodiscard]] bool isUnifiedHubSortNewestFirstFast() const noexcept {
 		return _unifiedHubSortNewestFirstFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool isWatchlistLiveToastEnabledFast() const noexcept {
+		return _watchlistLiveToastEnabledFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] bool hasWatchlistUsersFast() const noexcept {
+		return _hasWatchlistUsersFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] int ringVeryRecentMinFast() const noexcept {
+		return _ringVeryRecentMinFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] int ringShortOfflineMinFast() const noexcept {
+		return _ringShortOfflineMinFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] int ringMediumOfflineHoursFast() const noexcept {
+		return _ringMediumOfflineHoursFast.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] int ringVeryLongDaysFast() const noexcept {
+		return _ringVeryLongDaysFast.load(std::memory_order_relaxed);
 	}
 
 	// Suite A — per-account protection settings
@@ -153,6 +185,12 @@ private:
 	std::atomic<bool> _avatarRecencyRingSmoothGradientFast{ true };
 	std::atomic<bool> _unifiedInChatAccountSwitcherEnabledFast{ true };
 	std::atomic<bool> _unifiedHubSortNewestFirstFast{ true };
+	std::atomic<bool> _watchlistLiveToastEnabledFast{ true };
+	std::atomic<bool> _hasWatchlistUsersFast{ false };
+	std::atomic<int> _ringVeryRecentMinFast{ 15 };
+	std::atomic<int> _ringShortOfflineMinFast{ 120 };
+	std::atomic<int> _ringMediumOfflineHoursFast{ 24 };
+	std::atomic<int> _ringVeryLongDaysFast{ 7 };
 
 	rpl::event_stream<> _changes;
 };

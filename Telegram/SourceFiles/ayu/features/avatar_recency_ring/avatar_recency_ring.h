@@ -9,6 +9,7 @@
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring_core.h"
 
 #include <QtCore/QRectF>
+#include <QtCore/QString>
 #include <QtGui/QColor>
 
 class PeerData;
@@ -21,6 +22,11 @@ namespace Ayu::AvatarRecencyRing {
 [[nodiscard]] RingVisualState ComputeForPeer(
 	PeerData *peer,
 	int64_t nowSec = 0) noexcept;
+
+// Localized hover tooltip describing ring status and exact offline duration.
+[[nodiscard]] QString FormatRingTooltip(
+	PeerData *peer,
+	int64_t nowSec = 0);
 
 // Draws a precomputed recency ring around `avatarRect` (zero redundant computation).
 // Pass `outerWidth > 0` when matching `paintUserpicLeft(..., outerWidth, ...)` so RTL mirrors identically.

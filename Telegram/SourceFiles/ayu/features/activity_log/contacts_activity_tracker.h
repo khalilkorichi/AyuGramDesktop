@@ -7,6 +7,7 @@
 #pragma once
 
 #include "ayu/features/activity_log/activity_log_core.h"
+#include "ayu/features/activity_log/watchlist_toast_core.h"
 #include "base/basic_types.h"
 #include "base/timer.h"
 
@@ -37,7 +38,15 @@ public:
 		const MTPSendMessageAction &action);
 
 	void flushNow();
+	void resetTodayCount();
 	void shutdown();
+
+	[[nodiscard]] int todayEventsCount() const noexcept {
+		return _todayCount.current();
+	}
+	[[nodiscard]] rpl::producer<int> todayEventsCountValue() const {
+		return _todayCount.value();
+	}
 
 	[[nodiscard]] rpl::producer<> eventsAdded() const {
 		return _eventsAdded.events();
@@ -48,10 +57,14 @@ private:
 
 	void syncConfig();
 	void queueEvent(ContactActivityRecord rec, std::optional<ContactSnapshot> updatedSnap);
+	void maybeEmitWatchlistToast(const ContactActivityRecord &rec);
 
 	bool _initialized = false;
 	bool _dbSeeded = false;
 	ActivityDiffEngine _engine;
+	WatchlistToastGate _watchlistToastGate;
+	int64_t _todayJulianDay = 0;
+	rpl::variable<int> _todayCount = 0;
 	base::Timer _flushTimer;
 	base::Timer _pruneTimer;
 	std::vector<ContactActivityRecord> _pendingEvents;

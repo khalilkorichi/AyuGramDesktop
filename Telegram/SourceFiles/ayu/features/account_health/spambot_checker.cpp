@@ -33,7 +33,6 @@ namespace {
 constexpr auto kFirstPollDelayMs = crl::time(1800);
 constexpr auto kRetryPollDelayMs = crl::time(2400);
 constexpr auto kMaxPollAttempts = 4;
-constexpr auto kStaggerAllMs = crl::time(450);
 
 [[nodiscard]] Main::Session *FindSession(uint64 userId) {
 	if (!userId || !Core::IsAppLaunched() || !Core::App().domain().started()) {
@@ -179,6 +178,16 @@ struct ParsedReply {
 
 } // namespace
 
+SpamBotChecker::SpamBotChecker()
+: _batchJitterTimer([=] {
+	const auto nextId = _batchQueue.onJitterElapsed();
+	if (nextId != 0) {
+		_changes.fire({});
+		checkAccount(nextId);
+	}
+}) {
+}
+
 SpamBotChecker &SpamBotChecker::Instance() {
 	static SpamBotChecker instance;
 	return instance;
@@ -189,6 +198,7 @@ void SpamBotChecker::initialize() {
 		return;
 	}
 	_initialized = true;
+	_shuttingDown = false;
 	_cache.clear();
 	for (const auto &row : AyuDatabase::getAllAccountHealth()) {
 		HealthInfo info;
@@ -242,8 +252,19 @@ bool SpamBotChecker::isAnyChecking() const {
 	return !_checking.empty();
 }
 
+void SpamBotChecker::shutdown() {
+	_shuttingDown = true;
+	_batchJitterTimer.cancel();
+	_batchQueue.reset();
+	for (auto &[uid, tok] : _checkTokens) {
+		if (tok) *tok = false;
+	}
+	_checkTokens.clear();
+	_checking.clear();
+}
+
 void SpamBotChecker::checkAccount(uint64 userId) {
-	if (!userId || _checking.contains(userId)) {
+	if (_shuttingDown || !userId || _checking.contains(userId)) {
 		return;
 	}
 	const auto session = FindSession(userId);
@@ -258,6 +279,13 @@ void SpamBotChecker::checkAccount(uint64 userId) {
 	}
 
 	_checking.insert(userId);
+	auto token = std::make_shared<bool>(true);
+	_checkTokens[userId] = token;
+	session->lifetime().add([this, userId, token] {
+		if (!_shuttingDown && *token && _checking.contains(userId)) {
+			finishCheck(userId, SpamStatus::Error, u"Session closed"_q, QString(), false);
+		}
+	});
 	_changes.fire({});
 
 	if (const auto cachedPeer = session->data().peerByUsername(u"SpamBot"_q)) {
@@ -300,30 +328,42 @@ void SpamBotChecker::checkAccount(uint64 userId) {
 }
 
 void SpamBotChecker::checkAllAccounts() {
+	startBatchAudit();
+}
+
+void SpamBotChecker::startBatchAudit() {
 	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
 		return;
 	}
-	const auto accounts = Core::App().domain().orderedAccounts();
-	auto delayIndex = 0;
-	for (const auto &account : accounts) {
+	if (_batchQueue.progress().isActive()) {
+		return;
+	}
+	_batchJitterTimer.cancel();
+	std::vector<uint64_t> ids;
+	for (const auto &account : Core::App().domain().orderedAccounts()) {
 		const auto session = account->maybeSession();
 		if (!session) {
 			continue;
 		}
-		const auto uid = session->userId().bare;
-		if (_checking.contains(uid)) {
-			continue;
-		}
-		const auto delay = crl::time(delayIndex) * kStaggerAllMs;
-		++delayIndex;
-		if (delay == 0) {
-			checkAccount(uid);
-		} else {
-			base::call_delayed(delay, &Core::App(), [=] {
-				checkAccount(uid);
-			});
+		const auto uid = static_cast<uint64_t>(session->userId().bare);
+		if (uid > 0 && !_checking.contains(uid)) {
+			ids.push_back(uid);
 		}
 	}
+	if (!_batchQueue.start(ids)) {
+		return;
+	}
+	const auto firstId = _batchQueue.progress().currentAccountId;
+	_changes.fire({});
+	if (firstId != 0) {
+		checkAccount(firstId);
+	}
+}
+
+void SpamBotChecker::cancelBatchAudit() {
+	_batchJitterTimer.cancel();
+	_batchQueue.cancel();
+	_changes.fire({});
 }
 
 void SpamBotChecker::openSpamBotChat(
@@ -549,6 +589,13 @@ void SpamBotChecker::finishCheck(
 		const QString &summary,
 		const QString &rawReply,
 		bool persist) {
+	if (_shuttingDown) {
+		return;
+	}
+	if (const auto itTok = _checkTokens.find(userId); itTok != _checkTokens.end()) {
+		if (itTok->second) *itTok->second = false;
+		_checkTokens.erase(itTok);
+	}
 	_checking.erase(userId);
 
 	HealthInfo info;
@@ -567,6 +614,13 @@ void SpamBotChecker::finishCheck(
 		row.rawReply = rawReply.toStdString();
 		row.checkedAt = info.checkedAt;
 		AyuDatabase::upsertAccountHealth(row);
+	}
+
+	const auto step = _batchQueue.onAccountFinished(
+		static_cast<uint64_t>(userId),
+		base::RandomValue<uint32>());
+	if (step.waitJitter) {
+		_batchJitterTimer.callOnce(crl::time(step.jitterMs));
 	}
 
 	_changes.fire({});

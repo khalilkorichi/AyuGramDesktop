@@ -7,6 +7,7 @@
 #pragma once
 
 #include "ayu/features/activity_log/activity_log_core.h"
+#include "ayu/features/activity_log/contact_insights_core.h"
 
 #include <QtCore/QString>
 #include <atomic>
@@ -35,6 +36,12 @@ struct ActivityQueryFilter {
 	std::unordered_set<uint64_t> excludedUsers;
 };
 
+struct ExportResult {
+	bool ok = false;
+	int exportedRows = 0;
+	QString error;
+};
+
 // Dedicated local SQLite store (./tdata/ayu_activity.db) running exclusively
 // on a background crl::queue IO thread (Zero UI-thread disk I/O).
 class ActivityLogStore final {
@@ -52,6 +59,18 @@ public:
 		int offset,
 		int limit,
 		Fn<void(std::vector<ContactActivityRecord>)> callbackOnMain);
+
+	void queryTodayEventCount(Fn<void(int)> callbackOnMain);
+
+	void queryContactInsights(
+		uint64_t targetUserId,
+		Fn<void(ContactInsightsSummary)> callbackOnMain);
+
+	void exportFilteredEvents(
+		ActivityQueryFilter filter,
+		QString filePath,
+		bool asJson,
+		Fn<void(ExportResult)> callbackOnMain);
 
 	void pruneRetention(int retentionDays, int maxRows);
 	void deleteEventsForUser(uint64_t targetUserId, Fn<void()> doneOnMain = nullptr);

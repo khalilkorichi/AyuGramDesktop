@@ -75,7 +75,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtGui/QWindow>
 
-// AyuGram includes
+#include <QtWidgets/QToolTip>
 #include "ayu/ayu_settings.h"
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
 #include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
@@ -672,6 +672,7 @@ void TopBarWidget::paintEvent(QPaintEvent *e) {
 
 void TopBarWidget::paintTopBar(Painter &p) {
 	_unifiedSwitcherRect = QRect();
+	_topBarAvatarRect = QRect();
 	if (!_activeChat.key || _narrowRatio == 1.) {
 		return;
 	}
@@ -797,17 +798,19 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			&& _activeChat.section == Section::History
 			&& namePeer->isUser()) {
 			const auto ringState = Ayu::AvatarRecencyRing::ComputeForPeer(namePeer);
-			if (ringState.visible) {
-				if (_info && !_info->isHidden()) {
-					const auto &infoSt = infoButtonStyle();
-					const auto photoX = (infoSt.photoPosition.x() < 0)
-						? ((_info->width() - infoSt.photoSize) / 2)
-						: infoSt.photoPosition.x();
-					const auto photoY = (infoSt.photoPosition.y() < 0)
-						? ((_info->height() - infoSt.photoSize) / 2)
-						: infoSt.photoPosition.y();
-					const auto rx = _info->x() + photoX;
-					const auto ry = photoY;
+			if (_info && !_info->isHidden()) {
+				const auto &infoSt = infoButtonStyle();
+				const auto photoX = (infoSt.photoPosition.x() < 0)
+					? ((_info->width() - infoSt.photoSize) / 2)
+					: infoSt.photoPosition.x();
+				const auto photoY = (infoSt.photoPosition.y() < 0)
+					? ((_info->height() - infoSt.photoSize) / 2)
+					: infoSt.photoPosition.y();
+				const auto rx = _info->x() + photoX;
+				const auto ry = photoY;
+				_topBarAvatarRect = QRect(rx, ry, infoSt.photoSize, infoSt.photoSize)
+					.adjusted(-3, -3, 3, 3);
+				if (ringState.visible) {
 					Ayu::AvatarRecencyRing::PaintRingState(
 						p,
 						QRectF(rx, ry, infoSt.photoSize, infoSt.photoSize),
@@ -815,31 +818,33 @@ void TopBarWidget::paintTopBar(Painter &p) {
 						2.0f,
 						1.8f,
 						true);
-				} else if (namewidth > 120) {
-					const auto avSize = 34;
-					const auto avX = nameleft;
-					const auto avY = (st::topBarHeight - avSize) / 2;
-					namePeer->paintUserpicLeft(
-						p,
-						_topBarRingUserpic,
-						avX,
-						avY,
-						width(),
-						avSize);
-					Ayu::AvatarRecencyRing::PaintRingState(
-						p,
-						QRectF(avX, avY, avSize, avSize),
-						ringState,
-						2.0f,
-						2.0f,
-						true,
-						width());
-					const auto avShift = avSize + 10;
-					nameleft += avShift;
-					statusleft += avShift;
-					namewidth = std::max(0, namewidth - avShift);
-					statuswidth = std::max(0, statuswidth - avShift);
 				}
+			} else if (ringState.visible && namewidth > 120) {
+				const auto avSize = 34;
+				const auto avX = nameleft;
+				const auto avY = (st::topBarHeight - avSize) / 2;
+				_topBarAvatarRect = myrtlrect(avX, avY, avSize, avSize)
+					.adjusted(-3, -3, 3, 3);
+				namePeer->paintUserpicLeft(
+					p,
+					_topBarRingUserpic,
+					avX,
+					avY,
+					width(),
+					avSize);
+				Ayu::AvatarRecencyRing::PaintRingState(
+					p,
+					QRectF(avX, avY, avSize, avSize),
+					ringState,
+					2.0f,
+					2.0f,
+					true,
+					width());
+				const auto avShift = avSize + 10;
+				nameleft += avShift;
+				statusleft += avShift;
+				namewidth = std::max(0, namewidth - avShift);
+				statuswidth = std::max(0, statuswidth - avShift);
 			}
 		}
 
@@ -1236,6 +1241,10 @@ void TopBarWidget::mousePressEvent(QMouseEvent *e) {
 void TopBarWidget::mouseMoveEvent(QMouseEvent *e) {
 	const auto overSwitcher = !_unifiedSwitcherRect.isEmpty()
 		&& _unifiedSwitcherRect.contains(e->pos());
+	const auto overAvatar = !overSwitcher
+		&& !_topBarAvatarRect.isEmpty()
+		&& _topBarAvatarRect.contains(e->pos());
+
 	if (_unifiedSwitcherHovered != overSwitcher) {
 		_unifiedSwitcherHovered = overSwitcher;
 		if (overSwitcher) {
@@ -1251,17 +1260,37 @@ void TopBarWidget::mouseMoveEvent(QMouseEvent *e) {
 				u"Switch messaging account (Original: %1)"_q,
 				u"تبديل حساب المراسلة (الأصلي: %1)"_q)
 					.arg(QChar(0x2068) + originName + QChar(0x2069)));
-		} else {
+		} else if (!overAvatar) {
 			setToolTip(QString());
 		}
 		update(_unifiedSwitcherRect.adjusted(-2, -2, 2, 2));
 	}
+
+	if (_topBarAvatarHovered != overAvatar) {
+		_topBarAvatarHovered = overAvatar;
+		if (overAvatar) {
+			const auto tip = Ayu::AvatarRecencyRing::FormatRingTooltip(titleNamePeer());
+			setToolTip(tip);
+			if (!tip.isEmpty()) {
+				QToolTip::showText(
+					e->globalPosition().toPoint(),
+					tip,
+					this,
+					_topBarAvatarRect);
+			}
+		} else if (!overSwitcher) {
+			setToolTip(QString());
+			QToolTip::hideText();
+		}
+	}
 }
 
 void TopBarWidget::leaveEventHook(QEvent *e) {
-	if (_unifiedSwitcherHovered) {
+	if (_unifiedSwitcherHovered || _topBarAvatarHovered) {
 		_unifiedSwitcherHovered = false;
+		_topBarAvatarHovered = false;
 		setToolTip(QString());
+		QToolTip::hideText();
 		update();
 	}
 }
@@ -1274,14 +1303,16 @@ void TopBarWidget::infoClicked() {
 		_controller->showSection(std::make_shared<Info::Memento>(topic));
 	} else if (const auto sublist = key.sublist()) {
 		_controller->showSection(std::make_shared<Info::Memento>(sublist));
-	} else if (key.peer()->savedSublistsInfo()) {
-		_controller->showSection(Info::Memento::Default(key.peer()));
-	} else if (key.peer()->sharedMediaInfo()) {
-		_controller->showSection(std::make_shared<Info::Memento>(
-			key.peer(),
-			Info::Section(Storage::SharedMediaType::Photo)));
-	} else {
-		_controller->showPeerInfo(key.peer());
+	} else if (const auto peer = key.peer()) {
+		if (peer->savedSublistsInfo()) {
+			_controller->showSection(Info::Memento::Default(peer));
+		} else if (peer->sharedMediaInfo()) {
+			_controller->showSection(std::make_shared<Info::Memento>(
+				peer,
+				Info::Section(Storage::SharedMediaType::Photo)));
+		} else {
+			_controller->showPeerInfo(peer);
+		}
 	}
 }
 

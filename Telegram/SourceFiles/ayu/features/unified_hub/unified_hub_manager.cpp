@@ -15,6 +15,7 @@
 #include "data/data_session.h"
 #include "data/data_user.h"
 #include "history/history.h"
+#include "history/history_item.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
@@ -26,7 +27,8 @@
 namespace Ayu::UnifiedHub {
 namespace {
 
-constexpr auto kUnreadRefreshInterval = crl::time(3500);
+constexpr auto kUnreadRefreshInterval = crl::time(15000);
+constexpr auto kUnreadDebounceMs = crl::time(180);
 
 const std::array<QColor, 8> kAccentPalette = {
 	QColor(0x3B, 0x82, 0xF6), // Blue
@@ -47,7 +49,96 @@ Manager &Manager::Instance() {
 }
 
 Manager::Manager()
-: _refreshTimer([=] { refreshUnreadCount(); }) {
+: _refreshTimer([=] { refreshUnreadCount(); })
+, _unreadDebounceTimer([=] { refreshUnreadCount(); }) {
+}
+
+void Manager::rebuildTrackedPeerIndex() {
+	_trackedPeerIds.clear();
+	_trackedPeerIds.reserve(_entries.size());
+	for (const auto &e : _entries) {
+		if (e.peerId) {
+			_trackedPeerIds.insert(static_cast<uint64>(e.peerId));
+		}
+	}
+}
+
+void Manager::scheduleUnreadRefresh() {
+	if (!_unreadDebounceTimer.isActive()) {
+		_unreadDebounceTimer.callOnce(kUnreadDebounceMs);
+	}
+}
+
+void Manager::attachSessions() {
+	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
+		return;
+	}
+	std::unordered_set<Main::Account*> liveAccounts;
+	std::unordered_set<ID> liveIds;
+	for (const auto &[idx, account] : Core::App().domain().accounts()) {
+		const auto accPtr = account.get();
+		liveAccounts.insert(accPtr);
+		if (_accountLifetimes.find(accPtr) == _accountLifetimes.end()) {
+			auto &accLife = _accountLifetimes[accPtr];
+			accPtr->sessionChanges(
+			) | rpl::on_next([=] {
+				attachSessions();
+			}, accLife);
+		}
+		const auto session = accPtr->maybeSession();
+		if (!session) {
+			continue;
+		}
+		const auto accId = static_cast<ID>(session->userId().bare);
+		liveIds.insert(accId);
+		if (const auto it = _attachedSessions.find(accId);
+			it != _attachedSessions.end() && it->second.session == session) {
+			continue;
+		}
+		auto &slot = _attachedSessions[accId];
+		slot.lifetime.destroy();
+		slot.session = session;
+		// Event-driven instant notification when any message is sent or received (< 16ms Hub resort!)
+		session->data().newItemAdded(
+		) | rpl::on_next([=](not_null<HistoryItem*> item) {
+			const auto peerId = item->history()->peer->id;
+			if (!isPeerTracked(peerId)) {
+				return;
+			}
+			_activityUpdates.fire({ accId, peerId });
+			scheduleUnreadRefresh();
+		}, slot.lifetime);
+
+		session->data().unreadBadgeChanges(
+		) | rpl::on_next([=] {
+			if (!_entries.empty()) {
+				scheduleUnreadRefresh();
+			}
+		}, slot.lifetime);
+	}
+	for (auto it = _attachedSessions.begin(); it != _attachedSessions.end();) {
+		if (liveIds.find(it->first) == liveIds.end()) {
+			it = _attachedSessions.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = _accountLifetimes.begin(); it != _accountLifetimes.end();) {
+		if (liveAccounts.find(it->first) == liveAccounts.end()) {
+			it = _accountLifetimes.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void Manager::shutdown() {
+	_refreshTimer.cancel();
+	_unreadDebounceTimer.cancel();
+	_attachedSessions.clear();
+	_accountLifetimes.clear();
+	_lifetime.destroy();
+	_initialized = false;
 }
 
 void Manager::initialize() {
@@ -65,6 +156,7 @@ void Manager::initialize() {
 		}
 		return a.fakeId < b.fakeId;
 	});
+	rebuildTrackedPeerIndex();
 
 	_meta.clear();
 	for (const auto &row : AyuDatabase::getAllUnifiedChatMeta()) {
@@ -75,6 +167,18 @@ void Manager::initialize() {
 			.crmColor = row.crmColor,
 			.pinned = row.pinned,
 		};
+	}
+
+	attachSessions();
+	if (Core::IsAppLaunched() && Core::App().domain().started()) {
+		Core::App().domain().accountsChanges(
+		) | rpl::on_next([=] {
+			attachSessions();
+		}, _lifetime);
+		Core::App().domain().activeValue(
+		) | rpl::on_next([=] {
+			attachSessions();
+		}, _lifetime);
 	}
 
 	refreshUnreadCount();
@@ -110,6 +214,8 @@ void Manager::addChat(ID userId, PeerId peerId, int customColor) {
 	entry.entityCreateDate = base::unixtime::now();
 
 	_entries.push_back(entry);
+	rebuildTrackedPeerIndex();
+	attachSessions();
 	AyuDatabase::addUnifiedChat(entry);
 	refreshUnreadCount();
 	if (!_refreshTimer.isActive()) {
@@ -128,6 +234,7 @@ void Manager::removeChat(ID userId, PeerId peerId) {
 		return;
 	}
 	_entries.erase(it, _entries.end());
+	rebuildTrackedPeerIndex();
 	AyuDatabase::removeUnifiedChat(userId, rawPeer);
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().removeEntry(
 		static_cast<uint64_t>(userId),
@@ -466,6 +573,7 @@ void Manager::refreshUnreadCount() {
 	if (_unreadCount.current() != next) {
 		_unreadCount = next;
 	}
+	_unreadBadgeUpdates.fire({});
 }
 
 } // namespace Ayu::UnifiedHub
