@@ -463,8 +463,12 @@ void ContactsActivityTracker::flushNow() {
 	}
 	_pendingSnapshots.clear();
 
+	auto batchCopy = evs;
 	ActivityLogStore::Instance().enqueueBatch(std::move(evs), std::move(snaps));
 	_eventsAdded.fire({});
+	if (!batchCopy.empty()) {
+		_eventsFlushedBatch.fire(std::move(batchCopy));
+	}
 }
 
 void ContactsActivityTracker::shutdown() {

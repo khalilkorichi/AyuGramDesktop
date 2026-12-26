@@ -90,11 +90,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
 #include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/activity_log/activity_timeline_box.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "ayu/features/intelligence/advanced_search_box.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
 #include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "ayu/ui/power_tools/power_tools_boxes.h"
@@ -1003,35 +1005,36 @@ void MainMenu::setupMenu() {
 				st::defaultSubsectionTitle),
 			{ st::mainMenuCoverNameLeft, 4, 16, 4 });
 
-		// Live Account Health badge: Clean/Limited summary across logged-in accounts
+		// Live Account Health badge: unified 4-state semantic summary across logged-in accounts
 		const auto computeHealthBadge = []() -> QString {
 			if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
 				return QString();
 			}
 			auto total = 0;
 			auto clean = 0;
+			auto underReview = 0;
 			auto limited = 0;
 			auto &checker = Ayu::AccountHealth::SpamBotChecker::Instance();
-			auto &prot = Ayu::AccountHealth::ProtectionManager::Instance();
-			auto &bulk = Ayu::BulkSend::Manager::Instance();
+			using SBS = Ayu::AccountHealth::SemanticBadgeState;
 			for (const auto &acc : Core::App().domain().orderedAccounts()) {
 				const auto s = acc->maybeSession();
 				if (!s) continue;
 				++total;
-				const auto id = s->userId().bare;
-				const auto info = checker.healthFor(id);
-				const auto flooded = bulk.hadPeerFlood(id) || prot.hasPeerFloodFlag(id);
-				if (info.status == Ayu::AccountHealth::SpamStatus::Clean && !flooded) {
+				const auto badge = checker.semanticBadgeFor(s->userId().bare);
+				if (badge.state == SBS::Clean) {
 					++clean;
-				} else if (info.status == Ayu::AccountHealth::SpamStatus::LimitedTemp
-					|| info.status == Ayu::AccountHealth::SpamStatus::LimitedPermanent
-					|| flooded) {
+				} else if (badge.state == SBS::UnderReview) {
+					++underReview;
+				} else if (badge.state == SBS::TempLimited || badge.state == SBS::Restricted) {
 					++limited;
 				}
 			}
 			if (total <= 0) return QString();
 			if (limited > 0) {
 				return u"%1 !"_q.arg(limited);
+			}
+			if (underReview > 0) {
+				return u"%1 ⏳"_q.arg(underReview);
 			}
 			if (clean > 0) {
 				return u"%1/%2 ✓"_q.arg(clean).arg(total);
@@ -1041,7 +1044,9 @@ void MainMenu::setupMenu() {
 		auto healthBadge = rpl::merge(
 			rpl::single(rpl::empty),
 			Ayu::AccountHealth::SpamBotChecker::Instance().changes(),
+			Ayu::AccountHealth::SpamBotAppealManager::Instance().changes(),
 			Ayu::AccountHealth::ProtectionManager::Instance().changes(),
+			Ayu::UnifiedSettings::Store::Instance().changes(),
 			Core::App().domain().accountsChanges()
 		) | rpl::map(computeHealthBadge) | rpl::distinct_until_changed();
 

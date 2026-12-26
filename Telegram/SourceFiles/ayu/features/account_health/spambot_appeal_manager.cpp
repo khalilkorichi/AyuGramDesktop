@@ -243,7 +243,10 @@ void SpamBotAppealManager::ensureCooldownRestored(uint64 accountId) {
 void SpamBotAppealManager::persistCooldownNow(uint64 accountId) {
 	if (!accountId) return;
 	auto cfg = UnifiedSettings::Store::Instance().protectionFor(accountId);
-	cfg.lastAppealSubmittedUnixMs = QDateTime::currentMSecsSinceEpoch();
+	const auto nowMs = QDateTime::currentMSecsSinceEpoch();
+	cfg.lastAppealSubmittedUnixMs = nowMs;
+	cfg.appealUnderReview = true;
+	cfg.appealSubmittedAtSec = nowMs / 1000LL;
 	UnifiedSettings::Store::Instance().setProtectionFor(accountId, cfg);
 }
 

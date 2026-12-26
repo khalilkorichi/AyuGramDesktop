@@ -13,12 +13,15 @@
 #include <QtGui/QColor>
 #include <QtCore/QString>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 class History;
+class HistoryItem;
 class PeerData;
 
 namespace Main {
@@ -50,6 +53,13 @@ struct UiState {
 	QString filterCategory;
 	int filterScrollX = 0;
 	QString searchQuery;
+};
+
+struct InstantPreview {
+	QString text;
+	TimeId date = 0;
+	bool isOut = false;
+	MsgId msgId = 0;
 };
 
 class Manager final {
@@ -101,12 +111,28 @@ public:
 	[[nodiscard]] bool isPeerTracked(PeerId peerId) const noexcept {
 		return peerId && _trackedPeerIds.find(peerId.value) != _trackedPeerIds.end();
 	}
+	[[nodiscard]] bool isAccountPeerTracked(ID accId, PeerId peerId) const noexcept {
+		return accId && peerId
+			&& _trackedAccountPeers.find({ accId, peerId.value }) != _trackedAccountPeers.end();
+	}
+
+	[[nodiscard]] std::optional<InstantPreview> instantPreviewFor(
+		ID accId,
+		PeerId peerId) const;
+	[[nodiscard]] QString formatItemPreview(
+		not_null<HistoryItem*> item) const;
 
 	[[nodiscard]] rpl::producer<> changes() const {
 		return _changes.events();
 	}
 	[[nodiscard]] rpl::producer<std::pair<ID, PeerId>> activityUpdates() const {
 		return _activityUpdates.events();
+	}
+	[[nodiscard]] rpl::producer<std::pair<ID, PeerId>> peerVisualUpdates() const {
+		return _peerVisualUpdates.events();
+	}
+	[[nodiscard]] rpl::producer<PeerId> onlineStatusUpdates() const {
+		return _onlineStatusUpdates.events();
 	}
 	[[nodiscard]] rpl::producer<int> unreadCountValue() const {
 		return _unreadCount.value();
@@ -132,9 +158,13 @@ private:
 	bool _initialized = false;
 	std::vector<UnifiedChatEntry> _entries;
 	std::unordered_set<uint64> _trackedPeerIds;
+	std::set<std::pair<ID, uint64>> _trackedAccountPeers;
 	std::map<std::pair<ID, ID>, ChatMeta> _meta;
+	std::map<std::pair<ID, uint64>, InstantPreview> _instantPreviews;
 	rpl::event_stream<> _changes;
 	rpl::event_stream<std::pair<ID, PeerId>> _activityUpdates;
+	rpl::event_stream<std::pair<ID, PeerId>> _peerVisualUpdates;
+	rpl::event_stream<PeerId> _onlineStatusUpdates;
 	rpl::event_stream<> _unreadBadgeUpdates;
 	rpl::variable<int> _unreadCount = 0;
 	base::Timer _refreshTimer;

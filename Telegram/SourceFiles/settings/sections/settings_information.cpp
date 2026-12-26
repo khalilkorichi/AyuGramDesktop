@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_user_names.h"
 #include "api/api_user_privacy.h"
 #include "apiwrap.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/call_delayed.h"
 #include "base/options.h"
 #include "base/random.h"
@@ -79,8 +80,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
 #include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/ui/ayu_userpic.h"
 #include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
@@ -946,10 +950,15 @@ public:
 	, _userId(userId) {
 		resize(22, 22);
 		setCursor(style::cur_pointer);
-		setToolTip(u"Account Health (@SpamBot) — Click for details"_q);
+		refreshTooltip();
 
-		Ayu::AccountHealth::SpamBotChecker::Instance().changes(
+		rpl::merge(
+			Ayu::AccountHealth::SpamBotChecker::Instance().changes(),
+			Ayu::AccountHealth::SpamBotAppealManager::Instance().changes(),
+			Ayu::AccountHealth::ProtectionManager::Instance().changes(),
+			Ayu::UnifiedSettings::Store::Instance().changes()
 		) | rpl::on_next([=] {
+			refreshTooltip();
 			update();
 		}, lifetime());
 	}
@@ -959,18 +968,9 @@ protected:
 		auto p = Painter(this);
 		auto hq = PainterHighQualityEnabler(p);
 
-		const auto health = Ayu::AccountHealth::SpamBotChecker::Instance()
-			.healthFor(_userId);
-		QColor color = QColor(0x94, 0xA3, 0xB8);
-		using S = Ayu::AccountHealth::SpamStatus;
-		switch (health.status) {
-		case S::Clean: color = QColor(0x22, 0xC5, 0x5E); break;
-		case S::LimitedTemp: color = QColor(0xF5, 0x9E, 0x0B); break;
-		case S::LimitedPermanent:
-		case S::Error: color = QColor(0xEF, 0x44, 0x44); break;
-		case S::Checking: color = QColor(0x3B, 0x82, 0xF6); break;
-		default: break;
-		}
+		const auto badge = Ayu::AccountHealth::SpamBotChecker::Instance()
+			.semanticBadgeFor(_userId);
+		const auto color = QColor::fromRgba(static_cast<QRgb>(badge.argbColor));
 
 		if (isOver()) {
 			p.setPen(Qt::NoPen);
@@ -993,19 +993,25 @@ protected:
 		p.setBrush(QColor(color.red(), color.green(), color.blue(), 42));
 		p.drawPath(shield);
 
-		// Center indicator mark inside shield
-		if (health.status == S::Clean) {
+		// Center indicator mark inside shield (4-state semantic)
+		using SBS = Ayu::AccountHealth::SemanticBadgeState;
+		if (badge.state == SBS::Clean) {
 			p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
 			p.drawLine(QPointF(cx - 2.3, 11.2), QPointF(cx - 0.5, 13.0));
 			p.drawLine(QPointF(cx - 0.5, 13.0), QPointF(cx + 2.6, 9.6));
-		} else if (health.status == S::LimitedTemp
-			|| health.status == S::LimitedPermanent
-			|| health.status == S::Error) {
+		} else if (badge.state == SBS::TempLimited || badge.state == SBS::Restricted) {
 			p.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap));
 			p.drawLine(QPointF(cx, 8.6), QPointF(cx, 11.8));
 			p.setPen(Qt::NoPen);
 			p.setBrush(color);
 			p.drawEllipse(QPointF(cx, 14.0), 0.95, 0.95);
+		} else if (badge.state == SBS::UnderReview || badge.state == SBS::Checking) {
+			// Crisp horizontal review dots inside blue shield
+			p.setPen(Qt::NoPen);
+			p.setBrush(color);
+			p.drawEllipse(QPointF(cx - 2.6, 11.4), 1.0, 1.0);
+			p.drawEllipse(QPointF(cx, 11.4), 1.0, 1.0);
+			p.drawEllipse(QPointF(cx + 2.6, 11.4), 1.0, 1.0);
 		} else {
 			p.setPen(Qt::NoPen);
 			p.setBrush(color);
@@ -1013,7 +1019,24 @@ protected:
 		}
 	}
 
+	void enterEventHook(QEnterEvent *e) override {
+		refreshTooltip();
+		AbstractButton::enterEventHook(e);
+	}
+
 private:
+	void refreshTooltip() {
+		const auto badge = Ayu::AccountHealth::SpamBotChecker::Instance()
+			.semanticBadgeFor(_userId);
+		const auto label = Ayu::AccountHealth::SpamBotChecker::FormatSemanticBadgeLabel(
+			badge,
+			true);
+		const auto isolated = QChar(0x2068) + label + QChar(0x2069);
+		setToolTip(Ayu::UnifiedI18n::Tr(
+			u"Account Health: %1 — Click for details"_q,
+			u"صحة الحساب: %1 — انقر للتفاصيل"_q).arg(isolated));
+	}
+
 	uint64 _userId = 0;
 
 };

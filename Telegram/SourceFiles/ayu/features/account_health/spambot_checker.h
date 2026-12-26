@@ -6,6 +6,7 @@
 // Copyright @Radolyn, 2026
 #pragma once
 
+#include "ayu/features/account_health/account_health_badge_core.h"
 #include "ayu/features/account_health/batch_spambot_audit_core.h"
 #include "base/basic_types.h"
 #include "base/timer.h"
@@ -66,6 +67,12 @@ public:
 	[[nodiscard]] rpl::producer<> changes() const {
 		return _changes.events();
 	}
+
+	// Unified 4-state semantic badge resolver (Clean / Under Review / Temp Limited / Restricted).
+	[[nodiscard]] SemanticBadgeResult semanticBadgeFor(uint64 userId) const;
+	[[nodiscard]] static QString FormatSemanticBadgeLabel(
+		const SemanticBadgeResult &res,
+		bool includeElapsed = true);
 
 private:
 	SpamBotChecker();

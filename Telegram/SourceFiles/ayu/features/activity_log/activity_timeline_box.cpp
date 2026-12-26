@@ -9,11 +9,13 @@
 #include "ayu/features/activity_log/activity_log_store.h"
 #include "ayu/features/activity_log/contact_insights_core.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/activity_log/timeline_live_buffer_core.h"
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring_core.h"
 #include "ayu/features/intelligence/advanced_search_box.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_ui/preserve_scroll_helper.h"
 #include "ayu/ui/power_tools/power_tools_boxes.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -34,11 +36,14 @@
 #include "settings/settings_common.h"
 #include "ui/layers/generic_box.h"
 #include "ui/painter.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
 #include "ui/userpic_view.h"
 #include "ui/widgets/box_content_divider.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
@@ -622,6 +627,90 @@ private:
 	int _dragStartScrollX = 0;
 	bool _hoverLeft = false;
 	bool _hoverRight = false;
+};
+
+// Floating "↑ New Event" / "↑ N New Events" pill pinned below filters when scrolled down
+class NewEventsPillBar final : public Ui::RpWidget {
+public:
+	NewEventsPillBar(QWidget *parent, Fn<void()> onJumpTop)
+	: RpWidget(parent)
+	, _onJumpTop(std::move(onJumpTop)) {
+		setMouseTracking(true);
+		resize(width(), 34);
+	}
+
+	void setCount(int count) {
+		if (_count != count) {
+			_count = std::max(0, count);
+			update();
+		}
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 34;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		if (_count <= 0) {
+			_pillRect = QRect();
+			return;
+		}
+		const auto label = (_count == 1)
+			? Tr(u"↑ New Event"_q, u"↑ حدث جديد"_q)
+			: Tr(u"↑ %1 New Events"_q, u"↑ %1 أحداث جديدة"_q).arg(_count);
+		p.setFont(st::semiboldFont);
+		const auto w = std::min(std::max(110, st::semiboldFont->width(label) + 26), std::max(110, width() - 32));
+		const auto h = 24;
+		_pillRect = QRect((width() - w) / 2, (height() - h) / 2, w, h);
+
+		const auto accent = QColor(0x3B, 0x82, 0xF6);
+		p.setPen(Qt::NoPen);
+		p.setBrush(_hovered ? accent.lighter(112) : accent);
+		p.drawRoundedRect(_pillRect, 12, 12);
+
+		p.setPen(Qt::white);
+		p.drawText(
+			_pillRect,
+			Qt::AlignCenter,
+			st::semiboldFont->elided(label, std::max(0, _pillRect.width() - 12)));
+
+		p.fillRect(0, height() - st::lineWidth, width(), st::lineWidth, st::windowBgOver);
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		const auto over = !_pillRect.isEmpty() && _pillRect.contains(e->pos());
+		if (_hovered != over) {
+			_hovered = over;
+			setCursor(over ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hovered) {
+			_hovered = false;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() == Qt::LeftButton && !_pillRect.isEmpty() && _pillRect.contains(e->pos())) {
+			auto cb = _onJumpTop;
+			if (cb) cb();
+		}
+	}
+
+private:
+	Fn<void()> _onJumpTop;
+	QRect _pillRect;
+	int _count = 0;
+	bool _hovered = false;
 };
 
 // Compact horizontal toolbar for quick action pills (Ignored, Watchlist, Export CSV/JSON)
@@ -1416,24 +1505,32 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 		const auto weakList = QPointer<Ui::VerticalLayout>(listWrap);
 
 		const auto rebuildPending = std::make_shared<bool>(false);
-		const auto rebuildFn = std::make_shared<Fn<void()>>();
-		const auto weakRebuild = std::weak_ptr<Fn<void()>>(rebuildFn);
+		const auto resetScrollPending = std::make_shared<bool>(false);
+		const auto rebuildFn = std::make_shared<Fn<void(bool)>>();
+		const auto weakRebuild = std::weak_ptr<Fn<void(bool)>>(rebuildFn);
 		box->lifetime().add([rebuildFn] { *rebuildFn = nullptr; });
 
-		const auto scheduleRebuild = [=] {
-			if (!weakBox || *rebuildPending) return;
+		const auto scheduleRebuild = [=](bool resetScroll = false) {
+			if (!weakBox) return;
+			if (resetScroll) {
+				*resetScrollPending = true;
+			}
+			if (*rebuildPending) return;
 			*rebuildPending = true;
-			crl::on_main([=] {
+			crl::on_main(weakBox.data(), [=] {
 				if (!weakBox) return;
 				*rebuildPending = false;
+				const auto doReset = *resetScrollPending;
+				*resetScrollPending = false;
 				if (const auto fn = weakRebuild.lock(); fn && *fn) {
-					(*fn)();
+					(*fn)(doReset);
 				}
 			});
 		};
 
-		*rebuildFn = [=] {
+		*rebuildFn = [=](bool resetScroll) {
 			if (!weakBox || !weakList || !weakSearch) return;
+			const auto savedY = resetScroll ? 0 : std::max(0, weakBox->scrollTop());
 			const auto wrap = weakList.data();
 			wrap->clear();
 
@@ -1646,19 +1743,24 @@ void ShowIgnoredContactsBox(not_null<Window::SessionController*> controller) {
 			}
 
 			wrap->resizeToWidth(weakBox->width());
+			if (resetScroll) {
+				weakBox->scrollToY(0);
+			} else {
+				Ayu::UnifiedUi::RestoreBoxScroll(weakBox, savedY);
+			}
 		};
 
 		searchField->changes(
 		) | rpl::on_next([=] {
-			scheduleRebuild();
+			scheduleRebuild(true);
 		}, box->lifetime());
 
 		UnifiedSettings::Store::Instance().changes(
 		) | rpl::on_next([=] {
-			scheduleRebuild();
+			scheduleRebuild(false);
 		}, box->lifetime());
 
-		(*rebuildFn)();
+		(*rebuildFn)(true);
 		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 	}));
 }
@@ -1678,14 +1780,69 @@ void ShowActivityTimelineBox(
 		struct State {
 			ActivityQueryFilter filter;
 			std::vector<ContactActivityRecord> loaded;
+			int lastLoadedCount = 0;
 			bool hasMore = false;
 			uint64 queryGen = 0;
 			bool controlsPending = false;
 			bool multiAccount = false;
 			bool exportInProgress = false;
+			int pendingRestoreScrollY = -1;
+			crl::time lastManualRefreshMs = 0;
+			TimelineLiveBufferCore liveBuffer;
+			IgnoreUndoCore undoCore;
+			base::weak_ptr<Ui::Toast::Instance> activeUndoToast;
+			QPointer<Ui::SlideWrap<NewEventsPillBar>> newPillWrap;
+			QPointer<NewEventsPillBar> newPillBar;
 		};
 		const auto st = std::make_shared<State>();
 		st->filter.targetUserId = filterTargetUserId;
+
+		const auto matchesActiveFilter = [=](const ContactActivityRecord &r) -> bool {
+			const auto &f = st->filter;
+			if (f.accountId > 0 && r.accountId != f.accountId) {
+				return false;
+			}
+			if (f.targetUserId > 0 && r.targetUserId != f.targetUserId) {
+				return false;
+			}
+			if (f.targetUserId == 0) {
+				const auto &ex = UnifiedSettings::Store::Instance().activityLog().excludedUsers;
+				if (ex.find(r.targetUserId) != ex.end()) {
+					return false;
+				}
+			}
+			const auto et = static_cast<int>(r.type);
+			switch (f.category) {
+			case FilterCategory::OnlineOffline:
+				if (et != 0 && et != 1) return false;
+				break;
+			case FilterCategory::Typing:
+				if (et != 2 && et != 3) return false;
+				break;
+			case FilterCategory::Profile:
+				if (et != 4 && et != 5 && et != 6) return false;
+				break;
+			case FilterCategory::Groups:
+				if (et != 3 && et != 7 && et != 8) return false;
+				break;
+			case FilterCategory::All:
+			default:
+				break;
+			}
+			const auto needle = f.searchText.trimmed().toLower();
+			if (!needle.isEmpty()) {
+				const auto matchStr = [&](const std::string &s) {
+					return QString::fromStdString(s).toLower().contains(needle);
+				};
+				if (!matchStr(r.chatTitle)
+					&& !matchStr(r.oldValue)
+					&& !matchStr(r.newValue)
+					&& !QString::number(r.targetUserId).contains(needle)) {
+					return false;
+				}
+			}
+			return true;
+		};
 
 		std::vector<AccountChipStrip::Item> accItems;
 		accItems.push_back(AccountChipStrip::Item{
@@ -1709,10 +1866,10 @@ void ShowActivityTimelineBox(
 		st->multiAccount = (accItems.size() > 2);
 
 		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
-		const auto loadPageFn = std::make_shared<Fn<void(bool)>>();
+		const auto loadPageFn = std::make_shared<Fn<void(bool, bool)>>();
 		const auto renderTimelineFn = std::make_shared<Fn<void()>>();
 		const auto updateActionsFn = std::make_shared<Fn<void()>>();
-		const auto weakLoadPage = std::weak_ptr<Fn<void(bool)>>(loadPageFn);
+		const auto weakLoadPage = std::weak_ptr<Fn<void(bool, bool)>>(loadPageFn);
 		const auto weakRenderTimeline = std::weak_ptr<Fn<void()>>(renderTimelineFn);
 		const auto weakUpdateActions = std::weak_ptr<Fn<void()>>(updateActionsFn);
 		box->lifetime().add([loadPageFn, renderTimelineFn, updateActionsFn] {
@@ -1778,7 +1935,7 @@ void ShowActivityTimelineBox(
 			});
 		};
 
-		// Pinned Top Chrome: Search + Segmented Category Tabs + Scrollable Account Strip + Action Strip
+		// Pinned Top Chrome: Search + Segmented Category Tabs + Scrollable Account Strip + Action Strip + Floating "↑ New Event" Pill
 		auto pinnedTop = object_ptr<Ui::VerticalLayout>(box);
 		const auto searchField = pinnedTop->add(
 			object_ptr<Ui::InputField>(
@@ -1802,7 +1959,10 @@ void ShowActivityTimelineBox(
 			},
 			[=](int idx) {
 				st->filter.category = static_cast<FilterCategory>(std::clamp(idx, 0, 4));
-				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+				st->liveBuffer.reset();
+				if (st->newPillBar) st->newPillBar->setCount(0);
+				if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::instant);
+				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, false);
 			}));
 
 		if (st->multiAccount) {
@@ -1811,7 +1971,10 @@ void ShowActivityTimelineBox(
 				std::move(accItems),
 				[=](uint64_t accId) {
 					st->filter.accountId = accId;
-					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+					st->liveBuffer.reset();
+					if (st->newPillBar) st->newPillBar->setCount(0);
+					if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::instant);
+					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, false);
 				}));
 		}
 
@@ -1820,7 +1983,82 @@ void ShowActivityTimelineBox(
 			std::vector<ActionPillRow::Pill>{}));
 		const auto weakActionRow = QPointer<ActionPillRow>(actionRow);
 
+		const auto newPillWrapRaw = pinnedTop->add(
+			object_ptr<Ui::SlideWrap<NewEventsPillBar>>(
+				pinnedTop,
+				object_ptr<NewEventsPillBar>(pinnedTop, [=] {
+					(void)st->liveBuffer.consumePending();
+					if (st->newPillBar) st->newPillBar->setCount(0);
+					if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::normal);
+					if (weakBox) weakBox->scrollToY(0);
+					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, false);
+				})));
+		newPillWrapRaw->toggle(false, anim::type::instant);
+		st->newPillWrap = QPointer<Ui::SlideWrap<NewEventsPillBar>>(newPillWrapRaw);
+		st->newPillBar = QPointer<NewEventsPillBar>(newPillWrapRaw->entity());
+
 		box->setPinnedToTopContent(std::move(pinnedTop));
+
+		// Shared Ignore-with-4s-Undo-Toast helper (keeps exact scrollTop, zero jump!)
+		const auto ignoreContactWithUndo = [=](uint64_t uidToIgnore, QString nameDisplay) {
+			if (!uidToIgnore) return;
+			if (const auto prevToast = st->activeUndoToast.get()) {
+				prevToast->hideAnimated();
+			}
+			const auto nowMs = QDateTime::currentMSecsSinceEpoch();
+			const auto token = st->undoCore.beginIgnore(
+				uidToIgnore,
+				nameDisplay.toStdString(),
+				nowMs);
+			auto s = UnifiedSettings::Store::Instance().activityLog();
+			s.excludedUsers.insert(uidToIgnore);
+			UnifiedSettings::Store::Instance().setActivityLog(s);
+
+			TextWithEntities toastText;
+			toastText.append(Tr(
+				u"Ignored %1 — "_q,
+				u"تم تجاهل %1 — "_q).arg(IsolateBidi(nameDisplay)));
+			toastText.append(Ui::Text::Link(
+				Tr(u"Undo"_q, u"تراجع"_q),
+				u"internal:undo_ignore"_q));
+
+			Ui::Toast::Config toastCfg;
+			toastCfg.text = std::move(toastText);
+			toastCfg.duration = IgnoreUndoCore::kUndoDurationMs;
+			toastCfg.acceptinput = true;
+			toastCfg.filter = [st, weakBox, weakCtrl, token, nameDisplay](
+					const ClickHandlerPtr &,
+					Qt::MouseButton button) {
+				if (button != Qt::LeftButton) {
+					return true;
+				}
+				if (const auto activeToast = st->activeUndoToast.get()) {
+					activeToast->hideAnimated();
+				}
+				const auto restoredUid = st->undoCore.tryUndo(
+					token,
+					QDateTime::currentMSecsSinceEpoch());
+				if (restoredUid.has_value()) {
+					auto next = UnifiedSettings::Store::Instance().activityLog();
+					next.excludedUsers.erase(*restoredUid);
+					UnifiedSettings::Store::Instance().setActivityLog(next);
+					const auto doneMsg = Tr(
+						u"Restored %1 to Activity Timeline"_q,
+						u"تم التراجع وإعادة %1 إلى سجل النشاط"_q).arg(IsolateBidi(nameDisplay));
+					if (weakBox) {
+						weakBox->showToast(doneMsg);
+					} else if (const auto c = weakCtrl.get()) {
+						c->showToast(doneMsg);
+					}
+				}
+				return false;
+			};
+			if (weakBox) {
+				st->activeUndoToast = weakBox->showToast(std::move(toastCfg));
+			} else if (const auto c = weakCtrl.get()) {
+				st->activeUndoToast = c->showToast(std::move(toastCfg));
+			}
+		};
 
 		// Contact Insights Card at top of scroll area when viewing a specific contact
 		QPointer<ContactInsightsCard> weakInsights;
@@ -1879,17 +2117,23 @@ void ShowActivityTimelineBox(
 					.accent = isIgnored ? QColor(0x22, 0xC5, 0x5E) : QColor(0xEF, 0x44, 0x44),
 					.filled = isIgnored,
 					.onClick = [=] {
-						auto s = UnifiedSettings::Store::Instance().activityLog();
 						if (isIgnored) {
+							auto s = UnifiedSettings::Store::Instance().activityLog();
 							s.excludedUsers.erase(filterTargetUserId);
+							UnifiedSettings::Store::Instance().setActivityLog(s);
+							if (weakBox) {
+								weakBox->showToast(Tr(
+									u"Resumed tracking this contact"_q,
+									u"تم استئناف تتبع جهة الاتصال"_q));
+							} else if (const auto c = weakCtrl.get()) {
+								c->showToast(Tr(
+									u"Resumed tracking this contact"_q,
+									u"تم استئناف تتبع جهة الاتصال"_q));
+							}
 						} else {
-							s.excludedUsers.insert(filterTargetUserId);
-						}
-						UnifiedSettings::Store::Instance().setActivityLog(s);
-						if (const auto c = weakCtrl.get()) {
-							c->showToast(isIgnored
-								? Tr(u"Resumed tracking this contact"_q, u"تم استئناف تتبع جهة الاتصال"_q)
-								: Tr(u"Ignored contact — hidden from Activity Timeline"_q, u"تم تجاهل جهة الاتصال وإخفاء نشاطها"_q));
+							const auto u = FindUserAcrossAccounts(filterTargetUserId);
+							const auto nm = u ? u->name() : u"User #%1"_q.arg(filterTargetUserId);
+							ignoreContactWithUndo(filterTargetUserId, nm);
 						}
 					},
 				});
@@ -1924,6 +2168,12 @@ void ShowActivityTimelineBox(
 
 		*renderTimelineFn = [=] {
 			if (!weakBox) return;
+			const auto restoreY = (st->pendingRestoreScrollY >= 0)
+				? st->pendingRestoreScrollY
+				: std::max(0, weakBox->scrollTop());
+			const auto shouldScrollToZero = (st->pendingRestoreScrollY == 0);
+			st->pendingRestoreScrollY = -1;
+
 			timelineWrap->clear();
 			const auto nowSec = base::unixtime::now();
 			auto &hub = Ayu::UnifiedHub::Manager::Instance();
@@ -1938,7 +2188,7 @@ void ShowActivityTimelineBox(
 							u"لا توجد أحداث مسجّلة لهذا الفلتر بعد. يتم رصد الأحداث (أونلاين/أوفلاين، الكتابة، تغييرات الاسم/الصورة، ورسائل المجموعات المشتركة) لحظياً وبشكل سلبي عبر جميع الحسابات."_q),
 						st::boxLabel),
 					QMargins(16, 14, 16, 14));
-				timelineWrap->resizeToWidth(box->width());
+				timelineWrap->resizeToWidth(weakBox->width());
 				return;
 			}
 
@@ -1995,14 +2245,7 @@ void ShowActivityTimelineBox(
 				Fn<void()> onIgnoreCb;
 				if (filterTargetUserId == 0 && targetUidCopy > 0) {
 					onIgnoreCb = [=] {
-						auto s = UnifiedSettings::Store::Instance().activityLog();
-						s.excludedUsers.insert(targetUidCopy);
-						UnifiedSettings::Store::Instance().setActivityLog(s);
-						if (const auto c = weakCtrl.get()) {
-							c->showToast(Tr(
-								u"Ignored %1 — hidden from Activity Timeline"_q,
-								u"تم تجاهل %1 وإخفاؤه من سجل النشاط"_q).arg(IsolateBidi(dispNameShort)));
-						}
+						ignoreContactWithUndo(targetUidCopy, dispNameShort);
 					};
 				}
 
@@ -2037,19 +2280,40 @@ void ShowActivityTimelineBox(
 				moreBtn->setClickedCallback([=] {
 					crl::on_main([=] {
 						if (weakBox) {
-							if (const auto f = weakLoadPage.lock(); f && *f) (*f)(false);
+							if (const auto f = weakLoadPage.lock(); f && *f) (*f)(false, true);
 						}
 					});
 				});
 			}
 
-			timelineWrap->resizeToWidth(box->width());
+			timelineWrap->resizeToWidth(weakBox->width());
+			if (shouldScrollToZero) {
+				weakBox->scrollToY(0);
+			} else if (restoreY > 0) {
+				Ayu::UnifiedUi::RestoreBoxScroll(weakBox, restoreY);
+			}
 		};
 
-		*loadPageFn = [=](bool reset) {
+		*loadPageFn = [=](bool reset, bool preserveScroll) {
 			if (!weakBox) return;
+			auto fetchLimit = kPageSize;
 			if (reset) {
+				if (preserveScroll) {
+					if (!st->loaded.empty()) {
+						st->lastLoadedCount = int(st->loaded.size());
+					}
+					st->pendingRestoreScrollY = std::max(0, weakBox->scrollTop());
+					fetchLimit = std::clamp(
+						std::max({ kPageSize, int(st->loaded.size()), st->lastLoadedCount }),
+						kPageSize,
+						200);
+				} else {
+					st->pendingRestoreScrollY = 0;
+					st->lastLoadedCount = 0;
+				}
 				st->loaded.clear();
+			} else {
+				st->pendingRestoreScrollY = std::max(0, weakBox->scrollTop());
 			}
 			if (filterTargetUserId == 0) {
 				st->filter.excludedUsers = UnifiedSettings::Store::Instance().activityLog().excludedUsers;
@@ -2061,28 +2325,47 @@ void ShowActivityTimelineBox(
 			ActivityLogStore::Instance().queryPage(
 				st->filter,
 				offset,
-				kPageSize,
+				fetchLimit,
 				[=](std::vector<ContactActivityRecord> page) {
 					if (!weakBox || st->queryGen != gen) {
 						return;
 					}
-					st->hasMore = (int(page.size()) == kPageSize);
+					st->hasMore = (int(page.size()) == fetchLimit);
 					for (auto &r : page) {
 						st->loaded.push_back(std::move(r));
 					}
+					st->lastLoadedCount = int(st->loaded.size());
 					if (const auto f = weakRenderTimeline.lock(); f && *f) (*f)();
 				});
 		};
+
+		// Automatically dismiss the floating "↑ New Events" pill and load buffered events
+		// if the user manually scrolls back to the top of the timeline.
+		box->setInitScrollCallback([=] {
+			if (!weakBox) return;
+			weakBox->scrolls(
+			) | rpl::on_next([=] {
+				if (!weakBox) return;
+				if (!TimelineLiveBufferCore::IsScrolledDown(weakBox->scrollTop())
+					&& st->liveBuffer.shouldShowPill()) {
+					(void)st->liveBuffer.consumePending();
+					if (st->newPillBar) st->newPillBar->setCount(0);
+					if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::normal);
+					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, true);
+				}
+			}, weakBox->lifetime());
+		});
 
 		UnifiedSettings::Store::Instance().changes(
 		) | rpl::on_next([=] {
 			if (!st->controlsPending) {
 				st->controlsPending = true;
-				crl::on_main([=] {
+				crl::on_main(weakBox.data(), [=] {
 					if (!weakBox) return;
 					st->controlsPending = false;
 					if (const auto u = weakUpdateActions.lock(); u && *u) (*u)();
-					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+					// Always preserve exact scrollTop on settings/ignore/undo updates!
+					if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, true);
 				});
 			}
 		}, box->lifetime());
@@ -2091,19 +2374,49 @@ void ShowActivityTimelineBox(
 		) | rpl::on_next([=] {
 			if (!weakSearch) return;
 			st->filter.searchText = weakSearch->getLastText().trimmed();
-			if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+			st->liveBuffer.reset();
+			if (st->newPillBar) st->newPillBar->setCount(0);
+			if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::instant);
+			if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, false);
 		}, box->lifetime());
 
-		ContactsActivityTracker::Instance().eventsAdded(
-		) | rpl::on_next([=] {
-			if (st->loaded.size() <= kPageSize) {
-				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+		// Smart filtered live arrival handling: never jump scroll when user is scrolled down!
+		ContactsActivityTracker::Instance().eventsFlushedBatch(
+		) | rpl::on_next([=](const std::vector<ContactActivityRecord> &batch) {
+			if (!weakBox) return;
+			if (st->lastManualRefreshMs > 0
+				&& (crl::now() - st->lastManualRefreshMs) < 150) {
+				return;
 			}
-			refreshInsights();
+			auto matchedCount = 0;
+			auto targetInsightsTouched = false;
+			for (const auto &ev : batch) {
+				if (filterTargetUserId > 0 && ev.targetUserId == filterTargetUserId) {
+					targetInsightsTouched = true;
+				}
+				if (matchesActiveFilter(ev)) {
+					++matchedCount;
+				}
+			}
+			if (targetInsightsTouched) {
+				refreshInsights();
+			}
+			if (matchedCount <= 0) {
+				return;
+			}
+			const auto decision = st->liveBuffer.onNewEventsArrived(
+				weakBox->scrollTop(),
+				matchedCount);
+			if (decision == LiveArrivalDecision::RefreshQuietlyAtTop) {
+				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, true);
+			} else if (decision == LiveArrivalDecision::BufferAndShowPill) {
+				if (st->newPillBar) st->newPillBar->setCount(st->liveBuffer.pendingCount());
+				if (st->newPillWrap) st->newPillWrap->toggle(true, anim::type::normal);
+			}
 		}, box->lifetime());
 
 		(*updateActionsFn)();
-		(*loadPageFn)(true);
+		(*loadPageFn)(true, false);
 
 		box->addLeftButton(
 			rpl::single(Tr(u"Settings"_q, u"الإعدادات"_q)),
@@ -2115,8 +2428,12 @@ void ShowActivityTimelineBox(
 		box->addButton(
 			rpl::single(Tr(u"Refresh"_q, u"تحديث"_q)),
 			[=] {
+				st->lastManualRefreshMs = crl::now();
 				ContactsActivityTracker::Instance().flushNow();
-				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true);
+				st->liveBuffer.reset();
+				if (st->newPillBar) st->newPillBar->setCount(0);
+				if (st->newPillWrap) st->newPillWrap->toggle(false, anim::type::instant);
+				if (const auto f = weakLoadPage.lock(); f && *f) (*f)(true, true);
 				refreshInsights();
 			});
 		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
@@ -2170,6 +2487,7 @@ void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller
 			},
 			[=](int idx) {
 				*activeTab = idx;
+				if (weakBox) weakBox->scrollToY(0);
 				scheduleRebuild();
 			}));
 		box->setPinnedToTopContent(std::move(pinnedTop));
@@ -2180,6 +2498,7 @@ void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller
 
 		*rebuildFn = [=] {
 			if (!weakBox || !weakBody) return;
+			const auto savedY = std::max(0, weakBox->scrollTop());
 			const auto v = weakBody.data();
 			v->clear();
 
@@ -2716,6 +3035,7 @@ void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller
 			}
 
 			v->resizeToWidth(weakBox->width());
+			Ayu::UnifiedUi::RestoreBoxScroll(weakBox, savedY);
 		};
 
 		(*rebuildFn)();

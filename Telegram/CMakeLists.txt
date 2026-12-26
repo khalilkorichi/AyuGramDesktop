@@ -282,6 +282,7 @@ set(ayugram_files
         ayu/features/filters/filters_cache_controller.h
         ayu/features/filters/filters_utils.cpp
         ayu/features/filters/filters_utils.h
+        ayu/features/account_health/account_health_badge_core.h
         ayu/features/account_health/batch_spambot_audit_core.h
         ayu/features/account_health/cold_dm_guard_core.h
         ayu/features/account_health/protection_manager.cpp
@@ -299,6 +300,7 @@ set(ayugram_files
         ayu/features/activity_log/contact_insights_core.h
         ayu/features/activity_log/contacts_activity_tracker.cpp
         ayu/features/activity_log/contacts_activity_tracker.h
+        ayu/features/activity_log/timeline_live_buffer_core.h
         ayu/features/activity_log/watchlist_toast_core.h
         ayu/features/common_chats_typing/common_chats_typing_core.h
         ayu/features/common_chats_typing/common_chats_typing_tracker.cpp
@@ -324,6 +326,8 @@ set(ayugram_files
         ayu/features/unified_account_switcher/unified_account_switcher_core.h
         ayu/features/unified_hub/unified_hub_manager.cpp
         ayu/features/unified_hub/unified_hub_manager.h
+        ayu/features/unified_hub/unified_hub_preview_core.h
+        ayu/features/unified_ui/preserve_scroll_helper.h
         ayu/features/unified_settings/unified_feature_settings.cpp
         ayu/features/unified_settings/unified_feature_settings.h
         ayu/features/unified_settings/unified_i18n.h

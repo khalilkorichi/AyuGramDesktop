@@ -51,6 +51,9 @@ public:
 	[[nodiscard]] rpl::producer<> eventsAdded() const {
 		return _eventsAdded.events();
 	}
+	[[nodiscard]] rpl::producer<std::vector<ContactActivityRecord>> eventsFlushedBatch() const {
+		return _eventsFlushedBatch.events();
+	}
 
 private:
 	ContactsActivityTracker();
@@ -71,6 +74,7 @@ private:
 	std::unordered_map<uint64_t, ContactSnapshot> _pendingSnapshots;
 	std::unordered_map<uint64, rpl::lifetime> _sessionLifetimes;
 	rpl::event_stream<> _eventsAdded;
+	rpl::event_stream<std::vector<ContactActivityRecord>> _eventsFlushedBatch;
 	rpl::lifetime _lifetime;
 };
 

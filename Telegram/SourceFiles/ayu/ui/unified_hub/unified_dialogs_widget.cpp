@@ -10,6 +10,7 @@
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
 #include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_hub/unified_hub_preview_core.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
@@ -84,6 +85,50 @@ constexpr auto kOnlineDebounceInterval = crl::time(250);
 		return dt.toString(u"dd MMM"_q);
 	}
 	return dt.toString(u"dd.MM.yy"_q);
+}
+
+struct ResolvedPreview {
+	QString text;
+	TimeId date = 0;
+};
+
+[[nodiscard]] ResolvedPreview ResolveRowPreview(
+		Manager &manager,
+		ID activeUid,
+		ID originUid,
+		bool isSwitched,
+		PeerId peerId,
+		History *history) {
+	QString historyPreview;
+	TimeId historyDate = 0;
+	MsgId historyMsgId = 0;
+	if (history) {
+		if (const auto last = history->chatListMessage()) {
+			historyPreview = manager.formatItemPreview(last);
+			historyDate = last->date();
+			historyMsgId = last->id;
+		}
+	}
+	auto instant = manager.instantPreviewFor(activeUid, peerId);
+	if (!instant && isSwitched) {
+		instant = manager.instantPreviewFor(originUid, peerId);
+	}
+	if (instant) {
+		if (historyMsgId && instant->msgId == historyMsgId && !historyPreview.isEmpty()) {
+			return { historyPreview, historyDate };
+		}
+		if (ShouldPreferInstantPreview(
+				static_cast<int64_t>(instant->date),
+				static_cast<int64_t>(historyDate),
+				!historyPreview.isEmpty(),
+				instant->msgId.bare,
+				IsServerMsgId(instant->msgId),
+				historyMsgId.bare,
+				IsServerMsgId(historyMsgId))) {
+			return { instant->text, instant->date };
+		}
+	}
+	return { historyPreview, historyDate };
 }
 
 class CircleActionButton final : public Ui::AbstractButton {
@@ -771,17 +816,16 @@ public:
 				continue;
 			}
 
-			QString preview;
-			TimeId lastDate = 0;
-			int unread = 0;
-			if (history) {
-				unread = std::max(0, history->unreadCount());
-				if (const auto last = history->chatListMessage()) {
-					preview = last->notificationText().text;
-					preview.replace('\n', ' ');
-					lastDate = last->date();
-				}
-			}
+			const auto unread = history ? std::max(0, history->unreadCount()) : 0;
+			const auto resolved = ResolveRowPreview(
+				manager,
+				activeUid,
+				originUid,
+				isSwitched,
+				peerId,
+				history);
+			const auto &preview = resolved.text;
+			const auto lastDate = resolved.date;
 
 			Row row;
 			row.originUserId = originUid;
@@ -813,17 +857,15 @@ public:
 		}
 
 		// Default: newest activity first (pinned chats at top, then descending lastDate)
-		if (Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast()) {
+		const auto sortNewest = Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast();
+		if (sortNewest) {
 			std::stable_sort(_rows.begin(), _rows.end(), [](
 					const Row &a,
 					const Row &b) {
-				if (a.pinned != b.pinned) {
-					return a.pinned > b.pinned;
-				}
-				if (a.lastDate != b.lastDate) {
-					return a.lastDate > b.lastDate;
-				}
-				return a.pinnedOrder < b.pinnedOrder;
+				return CompareHubRows(
+					HubRowSortKey{ a.pinned, static_cast<int64_t>(a.lastDate), a.pinnedOrder },
+					HubRowSortKey{ b.pinned, static_cast<int64_t>(b.lastDate), b.pinnedOrder },
+					true);
 			});
 		}
 
@@ -844,9 +886,10 @@ public:
 		}
 	}
 
-	// Instant (<16ms) in-place activity update on message send/receive — zero full rebuild!
+	// Instant (<16ms) in-place activity update on message send/receive/edit/delete — zero full rebuild!
 	bool onPeerActivity(ID accId, PeerId peerId) {
 		auto &manager = Manager::Instance();
+		const auto nowSec = base::unixtime::now();
 		auto anyChanged = false;
 		auto anyDateChanged = false;
 		std::vector<int> touchedIndices;
@@ -861,33 +904,47 @@ public:
 			if (!history && row.isSwitched) {
 				history = manager.resolveHistory(row.originUserId, row.peerId);
 			}
-			if (!history) {
+			if (!history
+				&& !manager.instantPreviewFor(row.activeUserId, row.peerId)
+				&& (!row.isSwitched || !manager.instantPreviewFor(row.originUserId, row.peerId))) {
 				continue;
 			}
 
-			QString preview;
-			TimeId lastDate = row.lastDate;
-			const auto unread = std::max(0, history->unreadCount());
-			if (const auto last = history->chatListMessage()) {
-				preview = last->notificationText().text;
-				preview.replace('\n', ' ');
-				lastDate = last->date();
+			const auto resolved = ResolveRowPreview(
+				manager,
+				row.activeUserId,
+				row.originUserId,
+				row.isSwitched,
+				row.peerId,
+				history);
+			const auto unread = history ? std::max(0, history->unreadCount()) : row.unreadCount;
+			auto peer = manager.resolvePeer(row.activeUserId, row.peerId);
+			if (!peer && row.isSwitched) {
+				peer = manager.resolvePeer(row.originUserId, row.peerId);
 			}
-			const auto timeText = FormatShortTime(lastDate);
-			const auto changed = (row.lastDate != lastDate)
+			const auto u = peer ? peer->asUser() : nullptr;
+			const auto isOnline = u
+				&& !u->isBot()
+				&& !u->isSelf()
+				&& !u->lastseen().isHidden()
+				&& u->lastseen().isOnline(nowSec);
+			const auto timeText = FormatShortTime(resolved.date);
+			const auto changed = (row.lastDate != resolved.date)
 				|| (row.unreadCount != unread)
-				|| (row.preview != preview)
-				|| (row.timeText != timeText);
+				|| (row.preview != resolved.text)
+				|| (row.timeText != timeText)
+				|| (row.isOnline != isOnline);
 			if (!changed) {
 				continue;
 			}
-			if (row.lastDate != lastDate) {
+			if (row.lastDate != resolved.date) {
 				anyDateChanged = true;
 			}
-			row.lastDate = lastDate;
+			row.lastDate = resolved.date;
 			row.unreadCount = unread;
-			row.preview = preview;
+			row.preview = resolved.text;
 			row.timeText = timeText;
+			row.isOnline = isOnline;
 			anyChanged = true;
 			touchedIndices.push_back(i);
 		}
@@ -905,13 +962,10 @@ public:
 			std::stable_sort(_rows.begin(), _rows.end(), [](
 					const Row &a,
 					const Row &b) {
-				if (a.pinned != b.pinned) {
-					return a.pinned > b.pinned;
-				}
-				if (a.lastDate != b.lastDate) {
-					return a.lastDate > b.lastDate;
-				}
-				return a.pinnedOrder < b.pinnedOrder;
+				return CompareHubRows(
+					HubRowSortKey{ a.pinned, static_cast<int64_t>(a.lastDate), a.pinnedOrder },
+					HubRowSortKey{ b.pinned, static_cast<int64_t>(b.lastDate), b.pinnedOrder },
+					true);
 			});
 			syncActiveRowIndexLocked();
 			if (underMouse()) {
@@ -941,6 +995,28 @@ public:
 		return true;
 	}
 
+	void onPeerVisualUpdate(ID accId, PeerId peerId) {
+		auto &manager = Manager::Instance();
+		for (auto i = 0; i < int(_rows.size()); ++i) {
+			auto &row = _rows[i];
+			if (row.peerId != peerId
+				|| (row.activeUserId != accId && row.originUserId != accId)) {
+				continue;
+			}
+			auto peer = manager.resolvePeer(row.activeUserId, row.peerId);
+			if (!peer && row.isSwitched) {
+				peer = manager.resolvePeer(row.originUserId, row.peerId);
+			}
+			if (peer) {
+				const auto nextTitle = peer->name();
+				if (!nextTitle.isEmpty()) {
+					row.title = nextTitle;
+				}
+			}
+			updateRow(i);
+		}
+	}
+
 	void refreshLiveBadgesInPlace() {
 		auto &manager = Manager::Instance();
 		const auto nowSec = base::unixtime::now();
@@ -961,9 +1037,25 @@ public:
 				history = manager.resolveHistory(row.originUserId, row.peerId);
 			}
 			const auto unread = history ? std::max(0, history->unreadCount()) : row.unreadCount;
-			if (row.isOnline != isOnline || row.unreadCount != unread) {
-				row.isOnline = isOnline;
-				row.unreadCount = unread;
+			auto changed = (row.isOnline != isOnline || row.unreadCount != unread);
+			row.isOnline = isOnline;
+			row.unreadCount = unread;
+			if (row.lastDate == 0 && history && history->chatListMessage()) {
+				const auto resolved = ResolveRowPreview(
+					manager,
+					row.activeUserId,
+					row.originUserId,
+					row.isSwitched,
+					row.peerId,
+					history);
+				if (resolved.date > 0 || !resolved.text.isEmpty()) {
+					row.lastDate = resolved.date;
+					row.preview = resolved.text;
+					row.timeText = FormatShortTime(resolved.date);
+					changed = true;
+				}
+			}
+			if (changed) {
 				updateRow(i);
 			}
 		}
@@ -1180,7 +1272,9 @@ protected:
 				QRect(contentLeft, y + 36, previewAvail, 20),
 				Qt::AlignVCenter | Qt::AlignLeft,
 				st::dialogsTextFont->elided(
-					row.preview.isEmpty() ? u"Open chat"_q : row.preview,
+					row.preview.isEmpty()
+						? Ayu::UnifiedI18n::Tr(u"Open chat"_q, u"فتح المحادثة"_q)
+						: row.preview,
 					previewAvail));
 
 			if (!isActive && i + 1 < int(_rows.size())) {
@@ -1557,6 +1651,24 @@ SectionWidget::SectionWidget(
 		}
 	}, lifetime());
 
+	Manager::Instance().peerVisualUpdates(
+	) | rpl::on_next([=](std::pair<ID, PeerId> updateInfo) {
+		if (isVisible()) {
+			_list->onPeerVisualUpdate(updateInfo.first, updateInfo.second);
+		}
+	}, lifetime());
+
+	// Filtered & debounced live online status updates across ALL logged-in accounts
+	Manager::Instance().onlineStatusUpdates(
+	) | rpl::on_next([=](PeerId) {
+		if (!isVisible()) {
+			return;
+		}
+		if (!_onlineDebounceTimer.isActive()) {
+			_onlineDebounceTimer.callOnce(kOnlineDebounceInterval);
+		}
+	}, lifetime());
+
 	Manager::Instance().unreadBadgeUpdates(
 	) | rpl::on_next([=] {
 		if (isVisible()) {
@@ -1578,20 +1690,6 @@ SectionWidget::SectionWidget(
 	controller->activeChatChanges(
 	) | rpl::on_next([=] {
 		_list->syncActiveChat();
-	}, lifetime());
-
-	// Filtered & debounced live online status updates (O(1) tracked-peer gate — zero rebuild storm!)
-	controller->session().changes().peerUpdates(
-		Data::PeerUpdate::Flag::OnlineStatus
-	) | rpl::on_next([=](const Data::PeerUpdate &upd) {
-		if (!isVisible()
-			|| !upd.peer
-			|| !Manager::Instance().isPeerTracked(upd.peer->id)) {
-			return;
-		}
-		if (!_onlineDebounceTimer.isActive()) {
-			_onlineDebounceTimer.callOnce(kOnlineDebounceInterval);
-		}
 	}, lifetime());
 
 	refreshAll();

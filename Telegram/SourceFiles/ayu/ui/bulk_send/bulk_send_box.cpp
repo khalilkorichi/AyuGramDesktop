@@ -11,6 +11,7 @@
 #include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_ui/preserve_scroll_helper.h"
 #include "base/unixtime.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
@@ -808,7 +809,9 @@ void ShowBulkSendProgressBox(not_null<Window::SessionController*> controller) {
 					controller->showToast(u"Removed from Bulk DM log."_q);
 				}));
 
+		const auto weakBox = QPointer<Ui::GenericBox>(box.get());
 		const auto refresh = [=] {
+			if (!weakBox) return;
 			const auto snap = Manager::Instance().snapshot();
 			const auto effectiveAcc = snap.accountUserId
 				? snap.accountUserId
@@ -816,7 +819,7 @@ void ShowBulkSendProgressBox(not_null<Window::SessionController*> controller) {
 			auto items = Manager::Instance().trackerItemsFor(effectiveAcc);
 			header->setSnapshot(snap, int(items.size()));
 			listWidget->setItems(std::move(items));
-			listWidget->resizeToWidth(box->width());
+			listWidget->resizeToWidth(weakBox->width());
 		};
 
 		Manager::Instance().statusValue(

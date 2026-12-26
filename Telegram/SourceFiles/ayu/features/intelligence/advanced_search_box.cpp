@@ -13,6 +13,7 @@
 #include "ayu/features/intelligence/search_presets_core.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_ui/preserve_scroll_helper.h"
 #include "ayu/ui/bulk_send/bulk_send_box.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
@@ -1446,6 +1447,7 @@ void ShowSearchPlusBox(
 				},
 				[=](int idx) {
 					st->activeTab = idx;
+					if (weakBox) weakBox->scrollToY(0);
 					scheduleRebuild();
 				}));
 		}
@@ -1766,6 +1768,7 @@ void ShowSearchPlusBox(
 			st->pendingRequests = 1;
 			st->activeTab = 3;
 			if (weakTabBar) weakTabBar->setActive(3);
+			if (weakBox) weakBox->scrollToY(0);
 			scheduleRebuild();
 
 			const auto reqId = ss->api().request(MTPmessages_Search(
@@ -1844,6 +1847,7 @@ void ShowSearchPlusBox(
 						st->feedFilter = FeedFilterMode::SelectedMember;
 						st->activeTab = 1;
 						if (weakTabBar) weakTabBar->setActive(1);
+						if (weakBox) weakBox->scrollToY(0);
 						scheduleRebuild();
 					} else {
 						fetchMessagesByUserInGroup(uid, mName);
@@ -1886,6 +1890,7 @@ void ShowSearchPlusBox(
 			const auto s = weakSession.get();
 			if (!s) return;
 
+			const auto savedScrollY = std::max(0, weakBox->scrollTop());
 			const auto resultsWrap = weakResults.data();
 			resultsWrap->clear();
 			const auto nowSec = base::unixtime::now();
@@ -2417,6 +2422,7 @@ void ShowSearchPlusBox(
 
 			if (weakResults && weakBox) {
 				weakResults->resizeToWidth(weakBox->width());
+				Ayu::UnifiedUi::RestoreBoxScroll(weakBox, savedScrollY);
 			}
 		};
 
@@ -2443,6 +2449,7 @@ void ShowSearchPlusBox(
 						st->leftUserCandidateIds = { uid };
 						st->activeTab = 3;
 						if (weakTabBar) weakTabBar->setActive(3);
+						if (weakBox) weakBox->scrollToY(0);
 						scheduleRebuild();
 					} else {
 						if (weakBox) weakBox->closeBox();
@@ -2502,6 +2509,7 @@ void ShowSearchPlusBox(
 							st->leftUserCandidateIds = { peerToUser(p->id) };
 							st->activeTab = 3;
 							if (weakTabBar) weakTabBar->setActive(3);
+							if (weakBox) weakBox->scrollToY(0);
 							scheduleRebuild();
 						} else {
 							if (weakBox) weakBox->closeBox();
@@ -2529,6 +2537,7 @@ void ShowSearchPlusBox(
 			st->pendingRequests = int(terms.size());
 			st->activeTab = 3;
 			if (weakTabBar) weakTabBar->setActive(3);
+			if (weakBox) weakBox->scrollToY(0);
 			scheduleRebuild();
 
 			// Global contact lookup in group mode for departed members

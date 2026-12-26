@@ -104,6 +104,11 @@ void Store::loadFromDisk() {
 			cfg.autoFreezeMinutes = std::clamp(o.value(u"autoFreezeMinutes"_q).toInt(20), 5, 1440);
 			cfg.bypassUntilUnixSec = static_cast<int64_t>(o.value(u"bypassUntilUnixSec"_q).toDouble(0));
 			cfg.lastAppealSubmittedUnixMs = static_cast<int64_t>(o.value(u"lastAppealSubmittedUnixMs"_q).toDouble(0));
+			cfg.appealUnderReview = o.value(u"appealUnderReview"_q).toBool(false);
+			cfg.appealSubmittedAtSec = static_cast<int64_t>(o.value(u"appealSubmittedAtSec"_q).toDouble(0));
+			if (cfg.appealUnderReview && cfg.appealSubmittedAtSec <= 0 && cfg.lastAppealSubmittedUnixMs > 0) {
+				cfg.appealSubmittedAtSec = cfg.lastAppealSubmittedUnixMs / 1000LL;
+			}
 			cfg.sessionBypass = false;
 			_protection[accId] = cfg;
 		}
@@ -204,6 +209,8 @@ void Store::save() {
 			o[u"autoFreezeMinutes"_q] = cfg.autoFreezeMinutes;
 			o[u"bypassUntilUnixSec"_q] = static_cast<double>(cfg.bypassUntilUnixSec);
 			o[u"lastAppealSubmittedUnixMs"_q] = static_cast<double>(cfg.lastAppealSubmittedUnixMs);
+			o[u"appealUnderReview"_q] = cfg.appealUnderReview;
+			o[u"appealSubmittedAtSec"_q] = static_cast<double>(cfg.appealSubmittedAtSec);
 			protObj[QString::number(accId)] = o;
 		}
 		root[u"protection"_q] = protObj;

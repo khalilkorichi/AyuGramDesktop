@@ -9,7 +9,11 @@
 #include "api/api_common.h"
 #include "apiwrap.h"
 #include "ayu/data/ayu_database.h"
+#include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/account_health/spambot_appeal_manager.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
+#include "ayu/features/unified_settings/unified_feature_settings.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/call_delayed.h"
 #include "base/random.h"
 #include "base/unixtime.h"
@@ -614,6 +618,17 @@ void SpamBotChecker::finishCheck(
 		row.rawReply = rawReply.toStdString();
 		row.checkedAt = info.checkedAt;
 		AyuDatabase::upsertAccountHealth(row);
+
+		// Auto-clear persisted "Under Review" when @SpamBot returns Clean or a fresh post-grace limit.
+		auto prot = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+		if (ShouldClearUnderReviewOnSpamCheck(
+				prot.appealUnderReview,
+				prot.appealSubmittedAtSec,
+				static_cast<int>(status),
+				static_cast<int64_t>(info.checkedAt))) {
+			prot.appealUnderReview = false;
+			Ayu::UnifiedSettings::Store::Instance().setProtectionFor(userId, prot);
+		}
 	}
 
 	const auto step = _batchQueue.onAccountFinished(
@@ -624,6 +639,60 @@ void SpamBotChecker::finishCheck(
 	}
 
 	_changes.fire({});
+}
+
+SemanticBadgeResult SpamBotChecker::semanticBadgeFor(uint64 userId) const {
+	const auto info = healthFor(userId);
+	const auto appeal = SpamBotAppealManager::Instance().snapshotFor(userId);
+	const auto &protMgr = ProtectionManager::Instance();
+	const auto protCfg = Ayu::UnifiedSettings::Store::Instance().protectionFor(userId);
+	const auto hadFlood = Ayu::BulkSend::Manager::Instance().hadPeerFlood(userId)
+		|| protMgr.hasPeerFloodFlag(userId);
+	const auto isFrozen = (protMgr.modeFor(userId) == ProtectionMode::Frozen);
+
+	BadgeResolutionInput in;
+	in.spamStatusRaw = static_cast<int>(info.status);
+	in.checkedAtSec = static_cast<int64_t>(info.checkedAt);
+	in.appealActive = appeal.active;
+	in.underReviewPersisted = protCfg.appealUnderReview;
+	in.appealSubmittedAtSec = protCfg.appealSubmittedAtSec;
+	in.peerFloodFlag = hadFlood;
+	in.isFrozen = isFrozen;
+	in.nowSec = static_cast<int64_t>(base::unixtime::now());
+	return ResolveSemanticBadge(in);
+}
+
+QString SpamBotChecker::FormatSemanticBadgeLabel(
+		const SemanticBadgeResult &res,
+		bool includeElapsed) {
+	using Ayu::UnifiedI18n::Tr;
+	switch (res.state) {
+	case SemanticBadgeState::Clean:
+		return Tr(u"Clean"_q, u"سليم"_q);
+	case SemanticBadgeState::Checking:
+		return Tr(u"Checking..."_q, u"جارٍ الفحص..."_q);
+	case SemanticBadgeState::UnderReview:
+		if (res.isActivelyAppealing) {
+			return Tr(u"Appealing..."_q, u"جارٍ الطعن..."_q);
+		}
+		if (includeElapsed) {
+			const auto enAgo = QString::fromStdString(FormatAppealElapsedEn(res.elapsedSinceAppealSec));
+			const auto arAgo = QString::fromStdString(FormatAppealElapsedAr(res.elapsedSinceAppealSec));
+			return Tr(
+				u"Under Review · %1"_q,
+				u"قيد المراجعة · %1"_q).arg(Tr(enAgo, arAgo));
+		}
+		return Tr(u"Under Review"_q, u"قيد المراجعة"_q);
+	case SemanticBadgeState::TempLimited:
+		return Tr(u"Temp Limited"_q, u"مقيّد مؤقتاً"_q);
+	case SemanticBadgeState::Restricted:
+		return Tr(u"Restricted"_q, u"محظور بشدة"_q);
+	case SemanticBadgeState::Unknown:
+	default:
+		return res.isCheckError
+			? Tr(u"Check Error"_q, u"خطأ بالفحص"_q)
+			: Tr(u"Not Checked"_q, u"غير مفحوص"_q);
+	}
 }
 
 } // namespace Ayu::AccountHealth

@@ -9,11 +9,17 @@
 #include "apiwrap.h"
 #include "ayu/data/ayu_database.h"
 #include "ayu/features/unified_account_switcher/unified_account_switcher.h"
+#include "ayu/features/unified_hub/unified_hub_preview_core.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
 #include "base/unixtime.h"
 #include "core/application.h"
+#include "data/data_changes.h"
+#include "data/data_document.h"
+#include "data/data_media_types.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "dialogs/dialogs_key.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "main/main_account.h"
@@ -22,13 +28,61 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 #include <unordered_map>
 
 namespace Ayu::UnifiedHub {
 namespace {
 
 constexpr auto kUnreadRefreshInterval = crl::time(15000);
-constexpr auto kUnreadDebounceMs = crl::time(180);
+constexpr auto kUnreadDebounceMs = crl::time(60);
+
+[[nodiscard]] MediaPreviewKind ClassifyItemMedia(not_null<HistoryItem*> item) {
+	const auto media = item->media();
+	if (!media) {
+		return MediaPreviewKind::None;
+	}
+	if (media->photo()) {
+		return MediaPreviewKind::Photo;
+	}
+	if (const auto doc = media->document()) {
+		if (doc->isVoiceMessage()) {
+			return MediaPreviewKind::Voice;
+		}
+		if (doc->isVideoMessage()) {
+			return MediaPreviewKind::RoundVideo;
+		}
+		if (doc->sticker()) {
+			return MediaPreviewKind::Sticker;
+		}
+		if (doc->isGifv() || doc->isAnimation()) {
+			return MediaPreviewKind::Gif;
+		}
+		if (doc->isVideoFile()) {
+			return MediaPreviewKind::Video;
+		}
+		if (doc->isSong() || doc->isAudioFile()) {
+			return MediaPreviewKind::Audio;
+		}
+		return MediaPreviewKind::Document;
+	}
+	if (media->poll()) {
+		return MediaPreviewKind::Poll;
+	}
+	if (media->sharedContact()) {
+		return MediaPreviewKind::Contact;
+	}
+	if (media->location()) {
+		return MediaPreviewKind::Location;
+	}
+	if (media->call()) {
+		return MediaPreviewKind::Call;
+	}
+	if (media->webpage()) {
+		return MediaPreviewKind::None;
+	}
+	return MediaPreviewKind::Other;
+}
 
 const std::array<QColor, 8> kAccentPalette = {
 	QColor(0x3B, 0x82, 0xF6), // Blue
@@ -55,12 +109,70 @@ Manager::Manager()
 
 void Manager::rebuildTrackedPeerIndex() {
 	_trackedPeerIds.clear();
+	_trackedAccountPeers.clear();
 	_trackedPeerIds.reserve(_entries.size());
+	auto &switcher = Ayu::UnifiedAccountSwitcher::Controller::Instance();
 	for (const auto &e : _entries) {
 		if (e.peerId) {
-			_trackedPeerIds.insert(static_cast<uint64>(e.peerId));
+			const auto rawPeer = static_cast<uint64>(e.peerId);
+			const auto peerId = PeerIdFromRaw(e.peerId);
+			_trackedPeerIds.insert(rawPeer);
+			_trackedAccountPeers.insert({ e.userId, rawPeer });
+			const auto effUid = static_cast<ID>(switcher.effectiveAccountForEntry(
+				static_cast<uint64_t>(e.userId),
+				peerId));
+			if (effUid) {
+				_trackedAccountPeers.insert({ effUid, rawPeer });
+			}
 		}
 	}
+}
+
+std::optional<InstantPreview> Manager::instantPreviewFor(
+		ID accId,
+		PeerId peerId) const {
+	if (!accId || !peerId) {
+		return std::nullopt;
+	}
+	const auto it = _instantPreviews.find({ accId, peerId.value });
+	if (it == _instantPreviews.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
+QString Manager::formatItemPreview(not_null<HistoryItem*> item) const {
+	const auto arabic = Ayu::UnifiedI18n::IsArabic();
+	if (item->isService()) {
+		const auto raw = item->notificationText().text.toUtf8();
+		const auto clean = SanitizeSingleLineUtf8(
+			std::string_view(raw.constData(), static_cast<size_t>(raw.size())),
+			140);
+		return QString::fromUtf8(clean.data(), int(clean.size()));
+	}
+	const auto mediaKind = ClassifyItemMedia(item);
+	auto rawText = item->originalText().text;
+	if (rawText.isEmpty() && mediaKind == MediaPreviewKind::None) {
+		rawText = item->notificationText().text;
+	}
+	const auto utf8 = rawText.toUtf8();
+	const auto peer = item->history()->peer;
+	const auto showOut = item->out() && !peer->isSelf() && !peer->isBroadcast();
+	const auto formatted = FormatHubMessagePreview(
+		showOut,
+		std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())),
+		mediaKind,
+		arabic);
+	if (!formatted.empty()) {
+		return QString::fromUtf8(formatted.data(), int(formatted.size()));
+	}
+	const auto fallback = item->notificationText().text.toUtf8();
+	const auto clean = SanitizeSingleLineUtf8(
+		std::string_view(
+			fallback.constData(),
+			static_cast<size_t>(fallback.size())),
+		140);
+	return QString::fromUtf8(clean.data(), int(clean.size()));
 }
 
 void Manager::scheduleUnreadRefresh() {
@@ -99,14 +211,188 @@ void Manager::attachSessions() {
 		slot.lifetime.destroy();
 		slot.session = session;
 		// Event-driven instant notification when any message is sent or received (< 16ms Hub resort!)
+		// Note: History::newItemAdded notifies BEFORE updating unreadCount and chatListMessage(),
+		// so we snapshot the formatted preview directly from `item` and defer firing `_activityUpdates`
+		// to the next main-loop tick via crl::on_main(session, ...) when unreadCount is already updated.
 		session->data().newItemAdded(
 		) | rpl::on_next([=](not_null<HistoryItem*> item) {
-			const auto peerId = item->history()->peer->id;
-			if (!isPeerTracked(peerId)) {
+			if (!item->isHistoryEntry()
+				|| item->isScheduled()
+				|| item->isSponsored()
+				|| item->isAdminLogEntry()) {
 				return;
 			}
+			const auto history = item->history();
+			const auto peerId = history->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			const auto itemDate = item->date();
+			const auto chatLast = history->chatListMessage();
+			const auto key = std::make_pair(accId, peerId.value);
+			const auto existingIt = _instantPreviews.find(key);
+			const auto minAllowedDate = std::max<TimeId>(
+				chatLast ? chatLast->date() : TimeId(0),
+				(existingIt != _instantPreviews.end()) ? existingIt->second.date : TimeId(0));
+			if (itemDate >= minAllowedDate) {
+				_instantPreviews[key] = InstantPreview{
+					.text = formatItemPreview(item),
+					.date = itemDate,
+					.isOut = item->out(),
+					.msgId = item->id,
+				};
+			}
+			crl::on_main(session, [this, accId, peerId] {
+				if (!_initialized || !isAccountPeerTracked(accId, peerId)) {
+					return;
+				}
+				_activityUpdates.fire({ accId, peerId });
+			});
+			scheduleUnreadRefresh();
+		}, slot.lifetime);
+
+		session->data().itemIdChanged(
+		) | rpl::on_next([=](Data::Session::IdChange change) {
+			const auto peerId = change.newId.peer;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			const auto it = _instantPreviews.find({ accId, peerId.value });
+			if (it != _instantPreviews.end() && it->second.msgId == change.oldId) {
+				it->second.msgId = change.newId.msg;
+			}
+		}, slot.lifetime);
+
+		const auto syncCacheFromChatLast = [this](ID uid, PeerId pid, HistoryItem *last) {
+			if (!last) {
+				return;
+			}
+			const auto key = std::make_pair(uid, pid.value);
+			const auto it = _instantPreviews.find(key);
+			const auto shouldUpdate = (it == _instantPreviews.end())
+				|| (last->date() > it->second.date)
+				|| (last->id == it->second.msgId)
+				|| (last->date() == it->second.date
+					&& IsServerMsgId(last->id)
+					&& IsServerMsgId(it->second.msgId)
+					&& last->id > it->second.msgId);
+			if (shouldUpdate) {
+				_instantPreviews[key] = InstantPreview{
+					.text = formatItemPreview(last),
+					.date = last->date(),
+					.isOut = last->out(),
+					.msgId = last->id,
+				};
+			}
+		};
+
+		session->changes().historyUpdates(
+			Data::HistoryUpdate::Flag::MessageSent
+				| Data::HistoryUpdate::Flag::UnreadView
+				| Data::HistoryUpdate::Flag::ClientSideMessages
+				| Data::HistoryUpdate::Flag::OutboxRead
+		) | rpl::on_next([=](const Data::HistoryUpdate &upd) {
+			const auto peerId = upd.history->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			syncCacheFromChatLast(accId, peerId, upd.history->chatListMessage());
 			_activityUpdates.fire({ accId, peerId });
 			scheduleUnreadRefresh();
+		}, slot.lifetime);
+
+		session->data().chatListEntryRefreshes(
+		) | rpl::on_next([=](const Data::Session::ChatListEntryRefresh &upd) {
+			const auto history = upd.key.history();
+			if (!history) {
+				return;
+			}
+			const auto peerId = history->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			syncCacheFromChatLast(accId, peerId, history->chatListMessage());
+			_activityUpdates.fire({ accId, peerId });
+		}, slot.lifetime);
+
+		session->changes().messageUpdates(
+			Data::MessageUpdate::Flag::Edited
+				| Data::MessageUpdate::Flag::DialogRowRefresh
+		) | rpl::on_next([=](const Data::MessageUpdate &upd) {
+			const auto history = upd.item->history();
+			const auto peerId = history->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			const auto key = std::make_pair(accId, peerId.value);
+			const auto it = _instantPreviews.find(key);
+			const auto isCached = (it != _instantPreviews.end() && it->second.msgId == upd.item->id);
+			const auto isChatLast = (history->chatListMessage() == upd.item.get());
+			if (!isCached && !isChatLast) {
+				return;
+			}
+			_instantPreviews[key] = InstantPreview{
+				.text = formatItemPreview(upd.item),
+				.date = upd.item->date(),
+				.isOut = upd.item->out(),
+				.msgId = upd.item->id,
+			};
+			_activityUpdates.fire({ accId, peerId });
+		}, slot.lifetime);
+
+		session->data().itemRemoved(
+		) | rpl::on_next([=](not_null<const HistoryItem*> item) {
+			const auto peerId = item->history()->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			const auto key = std::make_pair(accId, peerId.value);
+			const auto it = _instantPreviews.find(key);
+			const auto wasCached = (it != _instantPreviews.end() && it->second.msgId == item->id);
+			if (wasCached) {
+				_instantPreviews.erase(it);
+			}
+			if (wasCached || item->history()->chatListMessage() == item.get()) {
+				crl::on_main(session, [this, accId, peerId] {
+					if (!_initialized || !isAccountPeerTracked(accId, peerId)) {
+						return;
+					}
+					_activityUpdates.fire({ accId, peerId });
+				});
+				scheduleUnreadRefresh();
+			}
+		}, slot.lifetime);
+
+		session->data().historyCleared(
+		) | rpl::on_next([=](not_null<const History*> history) {
+			const auto peerId = history->peer->id;
+			if (!isAccountPeerTracked(accId, peerId)) {
+				return;
+			}
+			_instantPreviews.erase({ accId, peerId.value });
+			crl::on_main(session, [this, accId, peerId] {
+				if (!_initialized || !isAccountPeerTracked(accId, peerId)) {
+					return;
+				}
+				_activityUpdates.fire({ accId, peerId });
+			});
+			scheduleUnreadRefresh();
+		}, slot.lifetime);
+
+		session->changes().peerUpdates(
+			Data::PeerUpdate::Flag::Photo
+				| Data::PeerUpdate::Flag::Name
+				| Data::PeerUpdate::Flag::OnlineStatus
+		) | rpl::on_next([=](const Data::PeerUpdate &upd) {
+			if (!upd.peer || !isAccountPeerTracked(accId, upd.peer->id)) {
+				return;
+			}
+			if (upd.flags & (Data::PeerUpdate::Flag::Photo | Data::PeerUpdate::Flag::Name)) {
+				_peerVisualUpdates.fire({ accId, upd.peer->id });
+			}
+			if (upd.flags & Data::PeerUpdate::Flag::OnlineStatus) {
+				_onlineStatusUpdates.fire_copy(upd.peer->id);
+			}
 		}, slot.lifetime);
 
 		session->data().unreadBadgeChanges(
@@ -123,6 +409,13 @@ void Manager::attachSessions() {
 			++it;
 		}
 	}
+	for (auto pit = _instantPreviews.begin(); pit != _instantPreviews.end();) {
+		if (liveIds.find(pit->first.first) == liveIds.end()) {
+			pit = _instantPreviews.erase(pit);
+		} else {
+			++pit;
+		}
+	}
 	for (auto it = _accountLifetimes.begin(); it != _accountLifetimes.end();) {
 		if (liveAccounts.find(it->first) == liveAccounts.end()) {
 			it = _accountLifetimes.erase(it);
@@ -135,6 +428,7 @@ void Manager::attachSessions() {
 void Manager::shutdown() {
 	_refreshTimer.cancel();
 	_unreadDebounceTimer.cancel();
+	_instantPreviews.clear();
 	_attachedSessions.clear();
 	_accountLifetimes.clear();
 	_lifetime.destroy();
@@ -170,6 +464,10 @@ void Manager::initialize() {
 	}
 
 	attachSessions();
+	Ayu::UnifiedAccountSwitcher::Controller::Instance().changes(
+	) | rpl::on_next([=] {
+		rebuildTrackedPeerIndex();
+	}, _lifetime);
 	if (Core::IsAppLaunched() && Core::App().domain().started()) {
 		Core::App().domain().accountsChanges(
 		) | rpl::on_next([=] {
@@ -233,12 +531,22 @@ void Manager::removeChat(ID userId, PeerId peerId) {
 	if (it == _entries.end()) {
 		return;
 	}
+	const auto effUid = static_cast<ID>(
+		Ayu::UnifiedAccountSwitcher::Controller::Instance().effectiveAccountForEntry(
+			static_cast<uint64_t>(userId),
+			peerId));
 	_entries.erase(it, _entries.end());
-	rebuildTrackedPeerIndex();
 	AyuDatabase::removeUnifiedChat(userId, rawPeer);
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().removeEntry(
 		static_cast<uint64_t>(userId),
 		peerId);
+	rebuildTrackedPeerIndex();
+	if (!isAccountPeerTracked(userId, peerId)) {
+		_instantPreviews.erase({ userId, peerId.value });
+	}
+	if (effUid && effUid != userId && !isAccountPeerTracked(effUid, peerId)) {
+		_instantPreviews.erase({ effUid, peerId.value });
+	}
 	persistOrder();
 	refreshUnreadCount();
 	if (_entries.empty()) {

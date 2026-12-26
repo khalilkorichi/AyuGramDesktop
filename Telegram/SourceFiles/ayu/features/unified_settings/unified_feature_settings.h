@@ -26,6 +26,8 @@ struct AccountProtectionSettings {
 	int autoFreezeMinutes = 20;
 	int64_t bypassUntilUnixSec = 0; // >now => timed pause; -1 => permanently bypassed
 	int64_t lastAppealSubmittedUnixMs = 0; // persisted 24h appeal cooldown lock
+	bool appealUnderReview = false;        // persisted 4-state Blue "Under Review" badge
+	int64_t appealSubmittedAtSec = 0;      // unix seconds when appeal was submitted
 	bool sessionBypass = false;     // in-memory only, resets on app restart
 };
 
