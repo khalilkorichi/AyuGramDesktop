@@ -514,8 +514,8 @@ void OpenWithRecipients(
 				u"Group Bulk DM (%1 recipients)"_q,
 				u"إرسال جماعي (%1 مستلم)"_q).arg(int(recipients.size()))
 			: Ayu::UnifiedI18n::Tr(
-				u"Online Bulk DM · %1 (%2)"_q,
-				u"إرسال جماعي للمتصلين · %1 (%2)"_q)
+				u"Bulk DM · %1 (%2)"_q,
+				u"إرسال جماعي · %1 (%2)"_q)
 					.arg(QChar(0x2068) + sourceTitle + QChar(0x2069))
 					.arg(int(recipients.size()));
 		box->setTitle(rpl::single(titleText));

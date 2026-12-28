@@ -38,6 +38,7 @@ public:
 	void destroyIcon();
 
 	void updateIcon();
+	void updateTooltip();
 
 	void createMenu();
 	void destroyMenu();

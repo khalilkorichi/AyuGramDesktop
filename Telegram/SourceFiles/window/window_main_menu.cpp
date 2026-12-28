@@ -94,6 +94,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/activity_log/activity_timeline_box.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/bulk_send/bulk_send_manager.h"
 #include "ayu/features/intelligence/advanced_search_box.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
@@ -1132,16 +1133,62 @@ void MainMenu::setupMenu() {
 			AyuSettings::setStayOnlineEnabled(uid, enabled);
 		}, stayOnlineToggle->lifetime());
 
+		auto blurLabel = rpl::single(rpl::empty) | rpl::then(
+			Ayu::PrivacyAutomation::Controller::Instance().changes()
+		) | rpl::map([] {
+			const auto snap = Ayu::PrivacyAutomation::Controller::Instance().blurSnapshot();
+			if (snap.bossKeyBlurLock) {
+				return Ayu::UnifiedI18n::Tr(
+					u"Blur Notifications (Boss Key)"_q,
+					u"تضبيب الإشعارات (طوارئ)"_q);
+			}
+			if (snap.autoBlurScreenShare || snap.autoBlurIdle) {
+				return Ayu::UnifiedI18n::Tr(
+					u"Blur Notifications (Auto)"_q,
+					u"تضبيب الإشعارات (تلقائي)"_q);
+			}
+			if (snap.streamerModeBlur) {
+				return Ayu::UnifiedI18n::Tr(
+					u"Blur Notifications (Streamer)"_q,
+					u"تضبيب الإشعارات (بث)"_q);
+			}
+			return Ayu::UnifiedI18n::Tr(
+				u"Blur Notifications"_q,
+				u"تضبيب الإشعارات"_q);
+		});
+
+		const auto blurResync = _menu->lifetime().make_state<rpl::event_stream<bool>>();
 		const auto blurToggle = addAction(
-			rpl::single(Ayu::UnifiedI18n::Tr(u"Blur Notifications"_q, u"تضبيب الإشعارات"_q)),
+			std::move(blurLabel),
 			{ &st::menuIconNotifications }
-		)->toggleOn(settings.notificationBlurEnabledValue());
+		)->toggleOn(rpl::merge(
+			Ayu::PrivacyAutomation::Controller::Instance().effectiveBlurValue(),
+			blurResync->events()));
 
 		blurToggle->toggledChanges(
-		) | rpl::filter([](bool enabled) {
-			return enabled != AyuSettings::getInstance().notificationBlurEnabled();
-		}) | rpl::on_next([](bool enabled) {
-			AyuSettings::getInstance().setNotificationBlurEnabled(enabled);
+		) | rpl::on_next([=](bool enabled) {
+			auto &privacy = Ayu::PrivacyAutomation::Controller::Instance();
+			const auto snap = privacy.blurSnapshot();
+			if (!enabled && (snap.autoBlurScreenShare || snap.autoBlurIdle)) {
+				privacy.setManualBlur(false);
+				blurResync->fire_copy(true);
+				const auto src = QString::fromStdString(snap.autoReasonLabel);
+				controller->showToast(Ayu::UnifiedI18n::Tr(
+					u"Auto-Blur is active (%1) — disable Auto-Blur in Unified Tools Settings > Protection to turn off now."_q,
+					u"التعتيم التلقائي نشط (%1) — أوقفه من إعدادات حزمة Unified > الحماية لتعطيله الآن."_q).arg(src));
+				return;
+			}
+			if (!enabled && snap.streamerModeBlur) {
+				privacy.setManualBlur(false);
+				blurResync->fire_copy(true);
+				controller->showToast(Ayu::UnifiedI18n::Tr(
+					u"Streamer Mode blur is active — disable Streamer Mode or its blur option to turn off."_q,
+					u"التضبيب مفعّل تلقائياً بسبب وضع البث — أوقف وضع البث لتعطيله."_q));
+				return;
+			}
+			if (enabled != snap.effectiveBlur || (!enabled && snap.bossKeyBlurLock)) {
+				privacy.setManualBlur(enabled);
+			}
 		}, blurToggle->lifetime());
 
 		addAction(

@@ -8,6 +8,7 @@
 
 #include "api/api_updates.h"
 #include "ayu/features/filters/filters_cache_controller.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
 #include "ayu/features/translator/ayu_translator.h"
 #include "ayu/ui/ayu_logo.h"
@@ -628,7 +629,8 @@ void AyuSettings::disableStayOnlineIfActive(uint64 userId) {
 
 bool AyuSettings::isNotificationBlurEffective() const {
 	const auto active = _notificationBlurEnabled.current()
-		|| (_notificationBlurInStreamerMode.current() && _streamerMode.current());
+		|| (_notificationBlurInStreamerMode.current() && _streamerMode.current())
+		|| Ayu::PrivacyAutomation::Controller::Instance().isEffectiveBlurFast();
 	return active && (_notificationBlurName.current()
 		|| _notificationBlurAvatar.current()
 		|| _notificationBlurMessage.current());

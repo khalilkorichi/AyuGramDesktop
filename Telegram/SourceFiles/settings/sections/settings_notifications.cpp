@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_authorizations.h"
 #include "ayu/ayu_settings.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include <array>
 #include "api/api_reactions_notify_settings.h"
 #include "api/api_ringtones.h"
@@ -1648,7 +1649,7 @@ void BuildSystemIntegrationAndAdvancedSection(SectionBuilder &builder) {
 
 		blurMaster->toggledChanges(
 		) | rpl::on_next([](bool checked) {
-			AyuSettings::getInstance().setNotificationBlurEnabled(checked);
+			Ayu::PrivacyAutomation::Controller::Instance().setManualBlur(checked);
 		}, blurMaster->lifetime());
 
 		const auto blurOptionsSlide = advancedWrap->add(

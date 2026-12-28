@@ -12,6 +12,7 @@
 #include "ayu/features/account_health/spambot_checker.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/common_chats_typing/common_chats_typing_tracker.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/translator/ayu_translator.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
@@ -61,6 +62,7 @@ void InitDatabase() {
 	Ayu::AccountHealth::SpamBotAppealManager::Instance().initialize();
 	Ayu::CommonChatsTyping::CommonChatsTypingTracker::Instance().initialize();
 	Ayu::ActivityLog::ContactsActivityTracker::Instance().initialize();
+	Ayu::PrivacyAutomation::Controller::Instance().initialize();
 }
 
 void InitWorker() {

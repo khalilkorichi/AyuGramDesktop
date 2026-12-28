@@ -172,6 +172,21 @@ void Store::loadFromDisk() {
 		_visualAndHub.unifiedHubSortNewestFirst = vh.value(u"unifiedHubSortNewestFirst"_q).toBool(true);
 	}
 
+	if (const auto pa = root.value(u"privacyAutomation"_q).toObject(); !pa.isEmpty()) {
+		_privacyAutomation.hasPersistedGlobalBlur = pa.contains(u"globalBlurNotifications"_q);
+		_privacyAutomation.globalBlurNotifications = pa.value(u"globalBlurNotifications"_q).toBool(false);
+		_privacyAutomation.autoBlurOnScreenShare = pa.value(u"autoBlurOnScreenShare"_q).toBool(false);
+		_privacyAutomation.autoBlurOnIdle = pa.value(u"autoBlurOnIdle"_q).toBool(false);
+		_privacyAutomation.autoBlurIdleMinutes = std::clamp(pa.value(u"autoBlurIdleMinutes"_q).toInt(5), 1, 240);
+		if (pa.contains(u"autoBlurWatchProcesses"_q)) {
+			_privacyAutomation.autoBlurWatchProcesses = pa.value(u"autoBlurWatchProcesses"_q).toString();
+		}
+		_privacyAutomation.bossKeyEnabled = pa.value(u"bossKeyEnabled"_q).toBool(true);
+		const auto shortcut = pa.value(u"bossKeyShortcut"_q).toString().trimmed();
+		_privacyAutomation.bossKeyShortcut = shortcut.isEmpty() ? u"Ctrl+Shift+B"_q : shortcut;
+		_privacyAutomation.bossKeyActionMode = std::clamp(pa.value(u"bossKeyActionMode"_q).toInt(0), 0, 1);
+	}
+
 	if (const auto sw = root.value(u"unifiedHubActiveAccounts"_q).toObject(); !sw.isEmpty()) {
 		_unifiedHubActiveAccounts.clear();
 		for (auto it = sw.begin(); it != sw.end(); ++it) {
@@ -264,6 +279,17 @@ void Store::save() {
 		vh[u"unifiedHubSortNewestFirst"_q] = _visualAndHub.unifiedHubSortNewestFirst;
 		root[u"visualAndHub"_q] = vh;
 
+		QJsonObject pa;
+		pa[u"globalBlurNotifications"_q] = _privacyAutomation.globalBlurNotifications;
+		pa[u"autoBlurOnScreenShare"_q] = _privacyAutomation.autoBlurOnScreenShare;
+		pa[u"autoBlurOnIdle"_q] = _privacyAutomation.autoBlurOnIdle;
+		pa[u"autoBlurIdleMinutes"_q] = _privacyAutomation.autoBlurIdleMinutes;
+		pa[u"autoBlurWatchProcesses"_q] = _privacyAutomation.autoBlurWatchProcesses;
+		pa[u"bossKeyEnabled"_q] = _privacyAutomation.bossKeyEnabled;
+		pa[u"bossKeyShortcut"_q] = _privacyAutomation.bossKeyShortcut;
+		pa[u"bossKeyActionMode"_q] = _privacyAutomation.bossKeyActionMode;
+		root[u"privacyAutomation"_q] = pa;
+
 		QJsonObject sw;
 		for (const auto &[k, activeId] : _unifiedHubActiveAccounts) {
 			if (k.first > 0 && k.second > 0 && activeId > 0 && activeId != k.first) {
@@ -340,6 +366,27 @@ void Store::setVisualAndHub(const VisualAndHubSettings &cfg) {
 	{
 		std::lock_guard lock(_mutex);
 		_visualAndHub = cfg;
+		syncFastAtomicsLocked();
+	}
+	save();
+	_changes.fire({});
+}
+
+PrivacyAutomationSettings Store::privacyAutomation() const {
+	std::lock_guard lock(_mutex);
+	return _privacyAutomation;
+}
+
+void Store::setPrivacyAutomation(const PrivacyAutomationSettings &cfg) {
+	{
+		std::lock_guard lock(_mutex);
+		_privacyAutomation = cfg;
+		_privacyAutomation.hasPersistedGlobalBlur = true;
+		_privacyAutomation.autoBlurIdleMinutes = std::clamp(_privacyAutomation.autoBlurIdleMinutes, 1, 240);
+		_privacyAutomation.bossKeyActionMode = std::clamp(_privacyAutomation.bossKeyActionMode, 0, 1);
+		if (_privacyAutomation.bossKeyShortcut.trimmed().isEmpty()) {
+			_privacyAutomation.bossKeyShortcut = u"Ctrl+Shift+B"_q;
+		}
 		syncFastAtomicsLocked();
 	}
 	save();

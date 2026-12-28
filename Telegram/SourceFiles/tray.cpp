@@ -19,6 +19,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
+#include "lang/lang_instance.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
 #include "window/window_controller.h"
 #include "lang_auto.h"
 
@@ -26,13 +32,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Core {
 
 QString TrayIconToolTip() {
+	if (Core::IsAppLaunched()) {
+		return Ayu::PrivacyAutomation::Controller::Instance().formattedTrayTooltip();
+	}
 	const auto counter = Core::App().unreadBadge();
 	return (counter > 0)
 		? u"%1 (%2)"_q.arg(AppName.utf16()).arg(counter)
 		: AppName.utf16();
 }
 
-Tray::Tray() {
+Tray::Tray()
+: _tooltipCoalesceTimer([=] {
+#ifdef Q_OS_WIN
+	_tray.updateTooltip();
+#else // Q_OS_WIN
+	_tray.updateIcon();
+#endif // Q_OS_WIN
+})
+, _reattachGhostWatchersTimer([=] {
+	attachGhostTooltipWatchers();
+	updateTooltip();
+}) {
 }
 
 void Tray::create() {
@@ -74,6 +94,39 @@ void Tray::create() {
 		rebuildMenu();
 	}, _tray.lifetime());
 
+	// Event-driven dynamic tray tooltip sync (Unread count, Language, Ghost Mode across all accounts, Blur/Auto-Blur/Boss Key)
+	Core::App().unreadBadgeChanges(
+	) | rpl::on_next([=] {
+		updateTooltip();
+	}, _tray.lifetime());
+
+	Lang::GetInstance().updated(
+	) | rpl::on_next([=] {
+		updateMenuText();
+		updateTooltip();
+	}, _tray.lifetime());
+
+	Ayu::PrivacyAutomation::Controller::Instance().changes(
+	) | rpl::on_next([=] {
+		updateMenuText();
+		updateTooltip();
+	}, _tray.lifetime());
+
+	ayuSettings.useGlobalGhostModeValue(
+	) | rpl::on_next([=](bool) {
+		if (!_reattachGhostWatchersTimer.isActive()) {
+			_reattachGhostWatchersTimer.callOnce(0);
+		}
+	}, _tray.lifetime());
+
+	Core::App().domain().accountsChanges(
+	) | rpl::on_next([=] {
+		if (!_reattachGhostWatchersTimer.isActive()) {
+			_reattachGhostWatchersTimer.callOnce(0);
+		}
+	}, _tray.lifetime());
+	attachGhostTooltipWatchers();
+
 	TrayAccountsMenu::SetupChangesSubscription(
 		[=] { rebuildMenu(); },
 		_tray.lifetime());
@@ -112,6 +165,16 @@ void Tray::rebuildMenu() {
 	}
 
 	if (!Core::App().passcodeLocked()) {
+		auto openHubText = _textUpdates.events(
+		) | rpl::map([] {
+			return Ayu::UnifiedI18n::Tr(
+				u"Open Unified Hub"_q,
+				u"فتح Unified Hub"_q);
+		});
+		_tray.addAction(
+			std::move(openHubText),
+			[=] { _openUnifiedHubClicks.fire({}); });
+
 		auto notificationsText = _textUpdates.events(
 		) | rpl::map([=] {
 			return Core::App().settings().desktopNotify()
@@ -122,6 +185,41 @@ void Tray::rebuildMenu() {
 		_tray.addAction(
 			std::move(notificationsText),
 			[=] { toggleSoundNotifications(); });
+
+		auto blurNotificationsText = _textUpdates.events_starting_with({})
+		| rpl::map([] {
+			using Ayu::UnifiedI18n::Tr;
+			const auto snap = Ayu::PrivacyAutomation::Controller::Instance().blurSnapshot();
+			if (snap.manualBlur) {
+				return Tr(
+					u"Disable Blur Notifications"_q,
+					u"إيقاف تضبيب الإشعارات"_q);
+			}
+			if (snap.bossKeyBlurLock) {
+				return Tr(
+					u"Disable Blur Notifications (Boss Key)"_q,
+					u"إيقاف تضبيب الإشعارات (طوارئ)"_q);
+			}
+			if (snap.autoBlurScreenShare || snap.autoBlurIdle) {
+				const auto src = QString::fromStdString(snap.autoReasonLabel);
+				return src.isEmpty()
+					? Tr(
+						u"Blur Notifications (Auto) — Lock ON"_q,
+						u"تضبيب الإشعارات (تلقائي) — تثبيت التشغيل"_q)
+					: Tr(
+						u"Blur Notifications (Auto: %1) — Lock ON"_q,
+						u"تضبيب الإشعارات (تلقائي: %1) — تثبيت التشغيل"_q).arg(src);
+			}
+			return Tr(
+				u"Enable Blur Notifications"_q,
+				u"تفعيل تضبيب الإشعارات"_q);
+		});
+
+		_tray.addAction(
+			std::move(blurNotificationsText),
+			[] {
+				Ayu::PrivacyAutomation::Controller::Instance().toggleManualBlur();
+			});
 	}
 
 	const auto &settings = AyuSettings::getInstance();
@@ -174,12 +272,45 @@ void Tray::rebuildMenu() {
 	updateMenuText();
 }
 
+void Tray::attachGhostTooltipWatchers() {
+	_ghostWatchLifetime.destroy();
+	AyuSettings::ghost().ghostModeActiveValue(
+	) | rpl::skip(1) | rpl::on_next([=](bool) {
+		updateTooltip();
+	}, _ghostWatchLifetime);
+
+	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
+		return;
+	}
+	for (const auto &[idx, account] : Core::App().domain().accounts()) {
+		const auto accPtr = account.get();
+		accPtr->sessionChanges(
+		) | rpl::on_next([=] {
+			if (!_reattachGhostWatchersTimer.isActive()) {
+				_reattachGhostWatchersTimer.callOnce(0);
+			}
+		}, _ghostWatchLifetime);
+		if (const auto s = accPtr->maybeSession()) {
+			AyuSettings::ghost(s).ghostModeActiveValue(
+			) | rpl::skip(1) | rpl::on_next([=](bool) {
+				updateTooltip();
+			}, _ghostWatchLifetime);
+		}
+	}
+}
+
 void Tray::updateMenuText() {
 	_textUpdates.fire({});
 }
 
 void Tray::updateIconCounters() {
 	_tray.updateIcon();
+}
+
+void Tray::updateTooltip() {
+	if (!_tooltipCoalesceTimer.isActive()) {
+		_tooltipCoalesceTimer.callOnce(50);
+	}
 }
 
 rpl::producer<> Tray::aboutToShowRequests() const {
@@ -193,6 +324,10 @@ rpl::producer<> Tray::showFromTrayRequests() const {
 			return !_activeForTrayIconAction;
 		})
 	);
+}
+
+rpl::producer<> Tray::openUnifiedHubRequests() const {
+	return _openUnifiedHubClicks.events();
 }
 
 rpl::producer<> Tray::hideToTrayRequests() const {

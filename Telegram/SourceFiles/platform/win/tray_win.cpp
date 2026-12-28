@@ -254,6 +254,13 @@ void Tray::updateIcon() {
 	_icon->updateToolTip(Core::TrayIconToolTip());
 }
 
+void Tray::updateTooltip() {
+	if (!_icon) {
+		return;
+	}
+	_icon->updateToolTip(Core::TrayIconToolTip());
+}
+
 void Tray::createMenu() {
 	if (!_menu) {
 		_menu = base::make_unique_q<Ui::PopupMenu>(nullptr);

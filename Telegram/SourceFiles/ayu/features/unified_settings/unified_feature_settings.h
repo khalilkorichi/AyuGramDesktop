@@ -82,6 +82,18 @@ struct VisualAndHubSettings {
 	bool unifiedHubSortNewestFirst = true;
 };
 
+struct PrivacyAutomationSettings {
+	bool globalBlurNotifications = false;
+	bool hasPersistedGlobalBlur = false;
+	bool autoBlurOnScreenShare = false;
+	bool autoBlurOnIdle = false;
+	int autoBlurIdleMinutes = 5; // 2 / 5 / 10 / 15
+	QString autoBlurWatchProcesses = u"obs64.exe, obs32.exe, discord.exe, discordptb.exe, discordcanary.exe, zoom.exe, ms-teams.exe, teams.exe, sharex.exe, bandicam.exe, xsplit.core.exe, streamlabs obs.exe"_q;
+	bool bossKeyEnabled = true;
+	QString bossKeyShortcut = u"Ctrl+Shift+B"_q;
+	int bossKeyActionMode = 0; // 0 = Privacy + Hide to Tray, 1 = Privacy Only
+};
+
 class Store final {
 public:
 	static Store &Instance();
@@ -155,6 +167,10 @@ public:
 	[[nodiscard]] VisualAndHubSettings visualAndHub() const;
 	void setVisualAndHub(const VisualAndHubSettings &cfg);
 
+	// Suite E — Smart System Tray, Auto-Blur (Screen Share / Idle) & Global Boss Key
+	[[nodiscard]] PrivacyAutomationSettings privacyAutomation() const;
+	void setPrivacyAutomation(const PrivacyAutomationSettings &cfg);
+
 	// Persisted (originAccountId, peerIdRaw) -> activeAccountId overrides for Unified Hub
 	[[nodiscard]] std::map<std::pair<uint64_t, uint64_t>, uint64_t> unifiedHubActiveAccounts() const;
 	void setUnifiedHubActiveAccounts(const std::map<std::pair<uint64_t, uint64_t>, uint64_t> &overrides);
@@ -175,6 +191,7 @@ private:
 	IntelligenceSettings _intelligence;
 	ActivityLogSettings _activityLog;
 	VisualAndHubSettings _visualAndHub;
+	PrivacyAutomationSettings _privacyAutomation;
 	std::map<std::pair<uint64_t, uint64_t>, uint64_t> _unifiedHubActiveAccounts;
 
 	std::atomic<bool> _activityLogEnabledFast{ true };

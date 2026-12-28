@@ -7,7 +7,9 @@
 #include "ayu/features/intelligence/advanced_search_box.h"
 
 #include "apiwrap.h"
+#include "ayu/features/account_health/protection_manager.h"
 #include "ayu/features/intelligence/channel_inspector.h"
+#include "ayu/features/intelligence/group_bulk_select_core.h"
 #include "ayu/features/intelligence/multi_query_search_core.h"
 #include "ayu/features/intelligence/online_members_core.h"
 #include "ayu/features/intelligence/search_presets_core.h"
@@ -35,6 +37,7 @@
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "window/window_session_controller.h"
 
@@ -62,6 +65,203 @@ using Ayu::UnifiedI18n::Tr;
 [[nodiscard]] QString IsolateBidi(const QString &s) {
 	return QChar(0x2068) + s + QChar(0x2069);
 }
+
+[[nodiscard]] bool HasIncomingPrivateMessageFast(
+		not_null<Main::Session*> session,
+		not_null<UserData*> user) {
+	const auto h = session->data().historyLoaded(user->id);
+	if (!h) {
+		return false;
+	}
+	if (h->unreadCount() > 0) {
+		return true;
+	}
+	if (h->inboxReadTillKnown() && h->inboxReadTillId() > 0) {
+		return true;
+	}
+	if (const auto last = h->chatListMessage()) {
+		if (!last->out() && last->isRegular()) {
+			return true;
+		}
+	}
+	auto checked = 0;
+	for (auto it = h->blocks.rbegin(); it != h->blocks.rend() && checked < 24; ++it) {
+		const auto &block = *it;
+		for (auto mit = block->messages.rbegin(); mit != block->messages.rend() && checked < 24; ++mit) {
+			++checked;
+			const auto item = (*mit)->data();
+			if (!item->out() && item->isRegular()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+[[nodiscard]] GroupMemberSelectCandidate MakeSelectCandidate(
+		not_null<Main::Session*> session,
+		not_null<UserData*> u,
+		int nowSec) {
+	const auto ls = u->lastseen();
+	return GroupMemberSelectCandidate{
+		.userId = peerToUser(u->id).bare,
+		.displayName = u->name().toStdString(),
+		.firstName = u->firstName.toStdString(),
+		.username = u->username().toStdString(),
+		.isBot = u->isBot(),
+		.isSelf = u->isSelf(),
+		.isDeleted = u->isInaccessible()
+			|| ((u->flags() & UserDataFlag::Deleted) != UserDataFlag(0)),
+		.isSupport = u->isSupport() || u->isServiceUser(),
+		.isContact = u->isContact(),
+		.hasIncomingMessage = HasIncomingPrivateMessageFast(session, u),
+		.isHidden = ls.isHidden(),
+		.isOnline = !ls.isHidden() && ls.isOnline(nowSec),
+	};
+}
+
+// Pinned bottom multi-select Bulk DM action bar (slides in smoothly when >= 1 member selected)
+class BulkSelectionBottomBar final : public Ui::RpWidget {
+public:
+	BulkSelectionBottomBar(
+		QWidget *parent,
+		Fn<void()> onClear,
+		Fn<void()> onSend)
+	: RpWidget(parent)
+	, _onClear(std::move(onClear))
+	, _onSend(std::move(onSend)) {
+		setMouseTracking(true);
+		resize(width(), 52);
+	}
+
+	void setCounts(int selectedCount, int coldDmCount, bool isFrozen) {
+		if (_selectedCount == selectedCount
+			&& _coldDmCount == coldDmCount
+			&& _isFrozen == isFrozen) {
+			return;
+		}
+		_selectedCount = selectedCount;
+		_coldDmCount = coldDmCount;
+		_isFrozen = isFrozen;
+		update();
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 52;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+		p.fillRect(0, 0, width(), st::lineWidth, st::windowBgOver);
+
+		const auto cy = height() / 2;
+		const auto right = width() - 16;
+
+		// Right-side CTA: [Send to Bulk DM] (reflects exact 200-recipient batch cap)
+		const auto effectiveSendCount = std::min(_selectedCount, 200);
+		const auto sendLabel = (_selectedCount > 200)
+			? Tr(u"Send to Bulk DM (200/%1)"_q, u"إرسال عبر Bulk DM (200/%1)"_q).arg(_selectedCount)
+			: Tr(u"Send to Bulk DM (%1)"_q, u"إرسال عبر Bulk DM (%1)"_q).arg(effectiveSendCount);
+		p.setFont(st::semiboldFont);
+		const auto sendW = std::min(210, st::semiboldFont->width(sendLabel) + 22);
+		_sendRect = QRect(right - sendW, cy - 15, sendW, 30);
+		const auto sendColor = _isFrozen ? QColor(0xEF, 0x44, 0x44) : QColor(0x22, 0xC5, 0x5E);
+		p.setPen(Qt::NoPen);
+		p.setBrush(_hoverSend ? sendColor.darker(108) : sendColor);
+		p.drawRoundedRect(_sendRect, 8, 8);
+		p.setPen(Qt::white);
+		p.drawText(_sendRect, Qt::AlignCenter, st::semiboldFont->elided(sendLabel, sendW - 10));
+
+		// Clear pill next to CTA
+		const auto clearLabel = Tr(u"Clear"_q, u"مسح"_q);
+		p.setFont(st::dialogsDateFont);
+		const auto clearW = st::dialogsDateFont->width(clearLabel) + 16;
+		_clearRect = QRect(_sendRect.left() - 8 - clearW, cy - 13, clearW, 26);
+		p.setPen(QPen(st::windowBgOver->c, 1.0));
+		p.setBrush(_hoverClear ? st::windowBgOver : st::windowBg);
+		p.drawRoundedRect(_clearRect, 7, 7);
+		p.setPen(st::windowSubTextFg);
+		p.drawText(_clearRect, Qt::AlignCenter, clearLabel);
+
+		// Left side: Selected count + Cold DM / Frozen badge
+		auto left = 16;
+		const auto leftLimit = std::max(left, _clearRect.left() - 8);
+		const auto selTxt = Tr(
+			u"Selected: %1"_q,
+			u"المحدّدون: %1"_q).arg(_selectedCount);
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		const auto selW = std::max(0, std::min(leftLimit - left, st::semiboldFont->width(selTxt) + 4));
+		p.drawText(
+			QRect(left, cy - 10, selW, 20),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::semiboldFont->elided(selTxt, selW));
+		left += selW + 8;
+
+		if (left + 36 < leftLimit) {
+			const auto badgeColor = _isFrozen
+				? QColor(0xEF, 0x44, 0x44)
+				: (_coldDmCount > 0 ? QColor(0xF5, 0x9E, 0x0B) : QColor(0x22, 0xC5, 0x5E));
+			const auto badgeTxt = _isFrozen
+				? Tr(u"PEER_FLOOD Frozen"_q, u"مجمّد (PEER_FLOOD)"_q)
+				: (_coldDmCount > 0
+					? Tr(u"Cold DMs: %1"_q, u"غرباء: %1"_q).arg(_coldDmCount)
+					: Tr(u"All Contacts"_q, u"جهات اتصال"_q));
+			p.setFont(st::dialogsDateFont);
+			const auto bw = std::min(leftLimit - left, st::dialogsDateFont->width(badgeTxt) + 14);
+			const auto br = QRect(left, cy - 10, bw, 20);
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(badgeColor.red(), badgeColor.green(), badgeColor.blue(), 34));
+			p.drawRoundedRect(br, 6, 6);
+			p.setPen(badgeColor);
+			p.drawText(br, Qt::AlignCenter, st::dialogsDateFont->elided(badgeTxt, bw - 8));
+		}
+	}
+
+	void mouseMoveEvent(QMouseEvent *e) override {
+		const auto hs = _sendRect.contains(e->pos());
+		const auto hc = _clearRect.contains(e->pos());
+		if (hs != _hoverSend || hc != _hoverClear) {
+			_hoverSend = hs;
+			_hoverClear = hc;
+			setCursor((hs || hc) ? style::cur_pointer : style::cur_default);
+			update();
+		}
+	}
+
+	void leaveEventHook(QEvent *) override {
+		if (_hoverSend || _hoverClear) {
+			_hoverSend = _hoverClear = false;
+			setCursor(style::cur_default);
+			update();
+		}
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) return;
+		if (_sendRect.contains(e->pos())) {
+			if (_onSend) _onSend();
+			return;
+		}
+		if (_clearRect.contains(e->pos())) {
+			if (_onClear) _onClear();
+		}
+	}
+
+private:
+	Fn<void()> _onClear;
+	Fn<void()> _onSend;
+	int _selectedCount = 0;
+	int _coldDmCount = 0;
+	bool _isFrozen = false;
+	QRect _sendRect;
+	QRect _clearRect;
+	bool _hoverSend = false;
+	bool _hoverClear = false;
+};
 
 enum class MemberStatusTier {
 	OnlineNow,      // Strictly server-emitted UserStatusOnline
@@ -840,6 +1040,17 @@ public:
 		resize(width(), 62);
 	}
 
+	void setBulkChecked(bool checked) {
+		if (_bulkChecked != checked) {
+			_bulkChecked = checked;
+			update();
+		}
+	}
+
+	[[nodiscard]] UserId userId() const noexcept {
+		return _info.userId;
+	}
+
 protected:
 	int resizeGetHeight(int newWidth) override {
 		return 62;
@@ -1219,7 +1430,10 @@ void ShowSearchPlusBox(
 			bool syncingLive = false;
 			uint64 selectedSenderId = 0;
 			QString selectedSenderName;
-			std::unordered_set<uint64> bulkSelectedIds;
+			GroupBulkSelectCore bulkSelect;
+			std::vector<QPointer<MemberIntelCard>> visibleCards;
+			QPointer<Ui::SlideWrap<BulkSelectionBottomBar>> bottomBulkWrap;
+			QPointer<BulkSelectionBottomBar> bottomBulkBar;
 
 			// Live participants fetched from server + loaded messages
 			std::unordered_set<uint64> serverParticipantIds;
@@ -1253,6 +1467,7 @@ void ShowSearchPlusBox(
 		};
 		const auto st = std::make_shared<State>();
 		st->activeTab = isGroup ? 0 : 3;
+		st->bulkSelect.resetScope(session->userId().bare, targetPeerId.value);
 		st->staggerTimer = std::make_unique<base::Timer>();
 
 		const auto cancelSearchRequests = [=] {
@@ -1453,6 +1668,110 @@ void ShowSearchPlusBox(
 		}
 		const auto weakTabBar = QPointer<SearchTabBar>(tabBarRaw);
 		box->setPinnedToTopContent(std::move(pinnedTop));
+
+		// In-place sync for multi-select checkboxes + pinned bottom Bulk DM bar (Zero layout clear, Zero scroll jump!)
+		const auto refreshBulkUiInPlace = [=] {
+			if (!weakBox) return;
+			for (const auto &card : st->visibleCards) {
+				if (card) {
+					card->setBulkChecked(st->bulkSelect.isSelected(card->userId().bare));
+				}
+			}
+			const auto ss = weakSession.get();
+			const auto nowS = base::unixtime::now();
+			auto validCount = 0;
+			auto coldCount = 0;
+			if (ss) {
+				for (const auto uidRaw : st->bulkSelect.selectedIds()) {
+					const auto u = ss->data().userLoaded(UserId(uidRaw));
+					if (!u) continue;
+					const auto cand = MakeSelectCandidate(ss, u, nowS);
+					if (!IsEligibleForManualBulkSelect(cand)) continue;
+					++validCount;
+					if (IsColdDmCandidate(cand)) {
+						++coldCount;
+					}
+				}
+			}
+			const auto isFrozen = ss
+				&& (Ayu::AccountHealth::ProtectionManager::Instance().modeFor(ss->userId().bare)
+					== Ayu::AccountHealth::ProtectionMode::Frozen);
+			if (st->bottomBulkBar) {
+				st->bottomBulkBar->setCounts(validCount, coldCount, isFrozen);
+			}
+			if (st->bottomBulkWrap) {
+				st->bottomBulkWrap->toggle(validCount > 0, anim::type::normal);
+			}
+		};
+
+		const auto launchBulkDmFromSelection = [=] {
+			const auto ss = weakSession.get();
+			const auto cc = weakCtrl.get();
+			if (!ss || !cc) return;
+			const auto accId = ss->userId().bare;
+			if (Ayu::AccountHealth::ProtectionManager::Instance().modeFor(accId)
+				== Ayu::AccountHealth::ProtectionMode::Frozen) {
+				cc->showToast(Tr(
+					u"Blocked by PEER_FLOOD Auto-Freeze. Unfreeze this account in Account Health first."_q,
+					u"تم الإيقاف بسبب التجميد التلقائي PEER_FLOOD. ألغِ التجميد من لوحة صحة الحساب أولاً."_q));
+				return;
+			}
+			const auto nowS = base::unixtime::now();
+			std::vector<GroupMemberSelectCandidate> rawCands;
+			const auto &orderedUids = st->bulkSelect.orderedSelectedIds();
+			rawCands.reserve(orderedUids.size());
+			for (const auto uidRaw : orderedUids) {
+				const auto u = ss->data().userLoaded(UserId(uidRaw));
+				if (!u) continue;
+				rawCands.push_back(MakeSelectCandidate(ss, u, nowS));
+			}
+			const auto summary = st->bulkSelect.buildFilteredSummary(rawCands, 200);
+			if (summary.recipients.empty()) {
+				cc->showToast(Tr(
+					u"No eligible users selected for Bulk DM."_q,
+					u"لا يوجد أعضاء مؤهلون محددون للإرسال الجماعي."_q));
+				return;
+			}
+			if (int(rawCands.size()) > 200 && int(summary.recipients.size()) == 200) {
+				cc->showToast(Tr(
+					u"Capped Bulk DM batch to first 200 selected recipients."_q,
+					u"تم تحديد دفعة الإرسال الجماعي بأول 200 مستلم محدد."_q));
+			}
+			std::vector<Ayu::BulkSend::Recipient> recs;
+			recs.reserve(summary.recipients.size());
+			for (const auto &fc : summary.recipients) {
+				Ayu::BulkSend::Recipient r;
+				r.userId = fc.userId;
+				r.displayName = QString::fromStdString(fc.displayName);
+				r.firstName = QString::fromStdString(fc.firstName);
+				r.username = QString::fromStdString(fc.username);
+				recs.push_back(std::move(r));
+			}
+			Ayu::BulkSend::OpenWithRecipients(
+				cc,
+				std::move(recs),
+				targetTitle,
+				[st, refreshBulkUiInPlace] {
+					st->bulkSelect.clear();
+					refreshBulkUiInPlace();
+				});
+		};
+
+		if (isGroup) {
+			auto bottomWrap = object_ptr<Ui::SlideWrap<BulkSelectionBottomBar>>(
+				box,
+				object_ptr<BulkSelectionBottomBar>(
+					box,
+					[=] {
+						st->bulkSelect.clear();
+						refreshBulkUiInPlace();
+					},
+					launchBulkDmFromSelection));
+			bottomWrap->toggle(false, anim::type::instant);
+			st->bottomBulkBar = QPointer<BulkSelectionBottomBar>(bottomWrap->entity());
+			st->bottomBulkWrap = QPointer<Ui::SlideWrap<BulkSelectionBottomBar>>(bottomWrap.data());
+			box->setPinnedToBottomContent(std::move(bottomWrap));
+		}
 
 		const auto resultsWrap = box->verticalLayout()->add(
 			object_ptr<Ui::VerticalLayout>(box));
@@ -1832,10 +2151,18 @@ void ShowSearchPlusBox(
 			const auto uid = m.userId;
 			const auto mName = m.name;
 			const auto hasLocalMsgs = (m.messageCount > 0);
-			const auto isBulkEligible = allowBulkCheck && !m.isBot && (m.tier == MemberStatusTier::OnlineNow);
-			const auto isBulkChecked = isBulkEligible
-				&& (st->bulkSelectedIds.find(uid.bare) != st->bulkSelectedIds.end());
-			weakResults->add(object_ptr<MemberIntelCard>(
+			const auto ss = weakSession.get();
+			const auto u = ss ? ss->data().userLoaded(uid) : nullptr;
+			const auto isBulkEligible = allowBulkCheck
+				&& u
+				&& !u->isSelf()
+				&& !u->isBot()
+				&& !u->isSupport()
+				&& !u->isServiceUser()
+				&& !u->isInaccessible()
+				&& ((u->flags() & UserDataFlag::Deleted) == UserDataFlag(0));
+			const auto isBulkChecked = isBulkEligible && st->bulkSelect.isSelected(uid.bare);
+			const auto card = weakResults->add(object_ptr<MemberIntelCard>(
 				weakResults.data(),
 				weakSession,
 				m,
@@ -1856,33 +2183,32 @@ void ShowSearchPlusBox(
 				[=] {
 					if (weakBox) weakBox->closeBox();
 					const auto c = weakCtrl.get();
-					const auto ss = weakSession.get();
-					if (c && ss) {
-						if (const auto u = ss->data().userLoaded(uid)) {
-							c->showPeerInfo(u);
+					const auto ss2 = weakSession.get();
+					if (c && ss2) {
+						if (const auto u2 = ss2->data().userLoaded(uid)) {
+							c->showPeerInfo(u2);
 						}
 					}
 				},
 				[=] {
 					if (weakBox) weakBox->closeBox();
 					const auto c = weakCtrl.get();
-					const auto ss = weakSession.get();
-					if (c && ss) {
-						if (const auto u = ss->data().userLoaded(uid)) {
-							c->showPeerHistory(u, Window::SectionShow::Way::Forward);
+					const auto ss2 = weakSession.get();
+					if (c && ss2) {
+						if (const auto u2 = ss2->data().userLoaded(uid)) {
+							c->showPeerHistory(u2, Window::SectionShow::Way::Forward);
 						}
 					}
 				},
 				isBulkEligible,
 				isBulkChecked,
 				isBulkEligible ? Fn<void()>([=] {
-					if (st->bulkSelectedIds.find(uid.bare) != st->bulkSelectedIds.end()) {
-						st->bulkSelectedIds.erase(uid.bare);
-					} else {
-						st->bulkSelectedIds.insert(uid.bare);
-					}
-					scheduleRebuild();
+					st->bulkSelect.toggle(uid.bare);
+					refreshBulkUiInPlace();
 				}) : Fn<void()>()));
+			if (isBulkEligible) {
+				st->visibleCards.push_back(QPointer<MemberIntelCard>(card));
+			}
 		};
 
 		*rebuildFn = [=] {
@@ -1892,6 +2218,7 @@ void ShowSearchPlusBox(
 
 			const auto savedScrollY = std::max(0, weakBox->scrollTop());
 			const auto resultsWrap = weakResults.data();
+			st->visibleCards.clear();
 			resultsWrap->clear();
 			const auto nowSec = base::unixtime::now();
 			const auto filterText = weakQuery->getLastText().trimmed().toLower();
@@ -1993,100 +2320,60 @@ void ShowSearchPlusBox(
 					return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
 				});
 
-				// Online Now -> Bulk DM handoff strip (strictly online non-bot members)
-				std::vector<UserId> visibleOnlineUids;
-				auto selectedVisibleCount = 0;
+				// Lightweight in-place selection toolbar for Online tab across full filtered list (up to 200)
+				std::vector<uint64_t> visibleOnlineUids;
+				std::vector<uint64_t> visibleEligibleUids;
+				const auto maxCards = std::min<std::size_t>(45, visible.size());
 				for (const auto &m : visible) {
-					if (!m.isBot && m.tier == MemberStatusTier::OnlineNow) {
-						visibleOnlineUids.push_back(m.userId);
-						if (st->bulkSelectedIds.find(m.userId.bare) != st->bulkSelectedIds.end()) {
-							++selectedVisibleCount;
+					const auto u = s->data().userLoaded(m.userId);
+					if (!u) continue;
+					const auto cand = MakeSelectCandidate(s, u, nowSec);
+					if (IsEligibleForManualBulkSelect(cand)) {
+						if (visibleEligibleUids.size() < 200) {
+							visibleEligibleUids.push_back(cand.userId);
+						}
+						if (IsStrictlyOnlineCandidate(cand) && visibleOnlineUids.size() < 200) {
+							visibleOnlineUids.push_back(cand.userId);
 						}
 					}
+					if (visibleEligibleUids.size() >= 200 && visibleOnlineUids.size() >= 200) {
+						break;
+					}
 				}
-				if (!visibleOnlineUids.empty()) {
-					const auto rawTargetCount = (selectedVisibleCount > 0)
-						? selectedVisibleCount
-						: int(visibleOnlineUids.size());
-					const auto targetCount = std::min(rawTargetCount, 200);
-					const auto allSelected = (selectedVisibleCount == int(visibleOnlineUids.size()));
-					resultsWrap->add(object_ptr<ChipStrip>(
-						resultsWrap,
-						std::vector<ChipStrip::Chip>{
-							{
-								allSelected
-									? Tr(u"Clear Selection"_q, u"إلغاء التحديد"_q)
-									: Tr(u"Select All Online (%1)"_q, u"تحديد كل المتصلين (%1)"_q)
-										.arg(int(visibleOnlineUids.size())),
-								QColor(0x3B, 0x82, 0xF6),
-								allSelected,
-								[=] {
-									if (allSelected) {
-										for (const auto uid : visibleOnlineUids) {
-											st->bulkSelectedIds.erase(uid.bare);
-										}
-									} else {
-										for (const auto uid : visibleOnlineUids) {
-											st->bulkSelectedIds.insert(uid.bare);
-										}
-									}
-									scheduleRebuild();
-								},
+				if (!visibleEligibleUids.empty()) {
+					std::vector<ChipStrip::Chip> selChips;
+					if (!visibleOnlineUids.empty()) {
+						selChips.push_back({
+							Tr(u"Select Online (%1)"_q, u"تحديد الأونلاين (%1)"_q)
+								.arg(int(visibleOnlineUids.size())),
+							QColor(0x22, 0xC5, 0x5E),
+							false,
+							[=] {
+								st->bulkSelect.selectMany(visibleOnlineUids);
+								refreshBulkUiInPlace();
 							},
-							{
-								Tr(u"Send to Bulk DM (%1)"_q, u"إرسال جماعي للمتصلين (%1)"_q)
-									.arg(targetCount),
-								QColor(0x22, 0xC5, 0x5E),
-								true,
-								[=] {
-									const auto ss = weakSession.get();
-									const auto cc = weakCtrl.get();
-									if (!ss || !cc) return;
-									const auto nowS = base::unixtime::now();
-									std::vector<OnlineBulkCandidateCore> rawCands;
-									rawCands.reserve(visibleOnlineUids.size());
-									for (const auto uid : visibleOnlineUids) {
-										if (selectedVisibleCount > 0
-											&& st->bulkSelectedIds.find(uid.bare) == st->bulkSelectedIds.end()) {
-											continue;
-										}
-										const auto u = ss->data().userLoaded(uid);
-										if (!u || u->isServiceUser() || u->isSupport()) continue;
-										const auto ls = u->lastseen();
-										rawCands.push_back(OnlineBulkCandidateCore{
-											.userId = uid.bare,
-											.displayName = u->name().toStdString(),
-											.firstName = u->firstName.toStdString(),
-											.username = u->username().toStdString(),
-											.isBot = u->isBot(),
-											.isSelf = u->isSelf(),
-											.isDeleted = u->isInaccessible()
-												|| ((u->flags() & UserDataFlag::Deleted) != UserDataFlag(0)),
-											.isHidden = ls.isHidden(),
-											.isOnline = !ls.isHidden() && ls.isOnline(nowS),
-										});
-									}
-									const auto filteredCands = FilterOnlineBulkCandidates(rawCands, 200);
-									if (filteredCands.empty()) {
-										cc->showToast(Tr(
-											u"No strictly online users available for Bulk DM right now."_q,
-											u"لا يوجد متصلون متاحون للإرسال الجماعي حالياً."_q));
-										return;
-									}
-									std::vector<Ayu::BulkSend::Recipient> recs;
-									recs.reserve(filteredCands.size());
-									for (const auto &fc : filteredCands) {
-										Ayu::BulkSend::Recipient r;
-										r.userId = fc.userId;
-										r.displayName = QString::fromStdString(fc.displayName);
-										r.firstName = QString::fromStdString(fc.firstName);
-										r.username = QString::fromStdString(fc.username);
-										recs.push_back(std::move(r));
-									}
-									Ayu::BulkSend::OpenWithRecipients(cc, std::move(recs), targetTitle);
-								},
-							},
-						}));
+						});
+					}
+					selChips.push_back({
+						Tr(u"Select All (%1)"_q, u"تحديد الكل (%1)"_q)
+							.arg(int(visibleEligibleUids.size())),
+						QColor(0x3B, 0x82, 0xF6),
+						false,
+						[=] {
+							st->bulkSelect.selectMany(visibleEligibleUids);
+							refreshBulkUiInPlace();
+						},
+					});
+					selChips.push_back({
+						Tr(u"Clear"_q, u"مسح التحديد"_q),
+						QColor(0x64, 0x74, 0x8B),
+						false,
+						[=] {
+							st->bulkSelect.clear();
+							refreshBulkUiInPlace();
+						},
+					});
+					resultsWrap->add(object_ptr<ChipStrip>(resultsWrap, std::move(selChips)));
 				}
 
 				if (visible.empty()) {
@@ -2098,7 +2385,6 @@ void ShowSearchPlusBox(
 						object_ptr<Ui::FlatLabel>(resultsWrap, emptyMsg, st::boxLabel),
 						QMargins(16, 12, 16, 12));
 				} else {
-					const auto maxCards = std::min<std::size_t>(45, visible.size());
 					for (std::size_t i = 0; i < maxCards; ++i) {
 						addMemberCard(visible[i], true);
 					}
@@ -2292,8 +2578,61 @@ void ShowSearchPlusBox(
 						QMargins(16, 12, 16, 12));
 				} else {
 					const auto maxShow = std::min<std::size_t>(50, filtered.size());
+					std::vector<uint64_t> memOnlineUids;
+					std::vector<uint64_t> memEligibleUids;
+					for (const auto &m : filtered) {
+						const auto u = s->data().userLoaded(m.userId);
+						if (!u) continue;
+						const auto cand = MakeSelectCandidate(s, u, nowSec);
+						if (IsEligibleForManualBulkSelect(cand)) {
+							if (memEligibleUids.size() < 200) {
+								memEligibleUids.push_back(cand.userId);
+							}
+							if (IsStrictlyOnlineCandidate(cand) && memOnlineUids.size() < 200) {
+								memOnlineUids.push_back(cand.userId);
+							}
+						}
+						if (memEligibleUids.size() >= 200 && memOnlineUids.size() >= 200) {
+							break;
+						}
+					}
+					if (!memEligibleUids.empty()) {
+						std::vector<ChipStrip::Chip> memSelChips;
+						if (!memOnlineUids.empty()) {
+							memSelChips.push_back({
+								Tr(u"Select Online (%1)"_q, u"تحديد الأونلاين (%1)"_q)
+									.arg(int(memOnlineUids.size())),
+								QColor(0x22, 0xC5, 0x5E),
+								false,
+								[=] {
+									st->bulkSelect.selectMany(memOnlineUids);
+									refreshBulkUiInPlace();
+								},
+							});
+						}
+						memSelChips.push_back({
+							Tr(u"Select All (%1)"_q, u"تحديد الكل (%1)"_q)
+								.arg(int(memEligibleUids.size())),
+							QColor(0x3B, 0x82, 0xF6),
+							false,
+							[=] {
+								st->bulkSelect.selectMany(memEligibleUids);
+								refreshBulkUiInPlace();
+							},
+						});
+						memSelChips.push_back({
+							Tr(u"Clear"_q, u"مسح التحديد"_q),
+							QColor(0x64, 0x74, 0x8B),
+							false,
+							[=] {
+								st->bulkSelect.clear();
+								refreshBulkUiInPlace();
+							},
+						});
+						resultsWrap->add(object_ptr<ChipStrip>(resultsWrap, std::move(memSelChips)));
+					}
 					for (std::size_t i = 0; i < maxShow; ++i) {
-						addMemberCard(filtered[i], false);
+						addMemberCard(filtered[i], true);
 					}
 				}
 			}
@@ -2423,6 +2762,9 @@ void ShowSearchPlusBox(
 			if (weakResults && weakBox) {
 				weakResults->resizeToWidth(weakBox->width());
 				Ayu::UnifiedUi::RestoreBoxScroll(weakBox, savedScrollY);
+			}
+			if (isGroup) {
+				refreshBulkUiInPlace();
 			}
 		};
 
@@ -2772,6 +3114,13 @@ void ShowSearchPlusBox(
 		}
 
 		(*rebuildFn)();
+		if (isGroup) {
+			refreshBulkUiInPlace();
+			Ayu::AccountHealth::ProtectionManager::Instance().changes(
+			) | rpl::on_next([=] {
+				refreshBulkUiInPlace();
+			}, box->lifetime());
+		}
 
 		box->addButton(
 			rpl::single(Tr(u"Search"_q, u"بحث"_q)),

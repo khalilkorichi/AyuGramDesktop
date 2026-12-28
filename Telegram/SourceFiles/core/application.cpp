@@ -45,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_feed_events.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
 #include "ayu/features/intelligence/contact_self_name.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "api/api_news_interests.h"
 #include "api/api_read_metrics.h"
@@ -304,6 +305,7 @@ Application::~Application() {
 	closeAdditionalWindows();
 
 	_private->proxyRotation = nullptr;
+	Ayu::PrivacyAutomation::Controller::Instance().shutdown();
 	Ayu::AccountHealth::SpamBotChecker::Instance().shutdown();
 	Ayu::UnifiedHub::Manager::Instance().shutdown();
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().shutdown();
@@ -689,6 +691,18 @@ void Application::createTray() {
 	_tray->showFromTrayRequests(
 	) | rpl::on_next([=] {
 		activate();
+	}, _lifetime);
+
+	_tray->openUnifiedHubRequests(
+	) | rpl::on_next([=] {
+		activate();
+		if (const auto w = activePrimaryWindow()) {
+			w->setUnifiedHubMode(true);
+		} else if (_lastActivePrimaryWindow) {
+			_lastActivePrimaryWindow->setUnifiedHubMode(true);
+		} else if (_lastActiveWindow) {
+			_lastActiveWindow->setUnifiedHubMode(true);
+		}
 	}, _lifetime);
 
 	_tray->hideToTrayRequests(

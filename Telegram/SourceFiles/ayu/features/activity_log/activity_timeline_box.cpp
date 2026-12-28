@@ -12,6 +12,9 @@
 #include "ayu/features/activity_log/timeline_live_buffer_core.h"
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring_core.h"
 #include "ayu/features/intelligence/advanced_search_box.h"
+#include "ayu/features/privacy_automation/auto_blur_guard_core.h"
+#include "ayu/features/privacy_automation/global_boss_key_core.h"
+#include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
@@ -2440,6 +2443,158 @@ void ShowActivityTimelineBox(
 	}));
 }
 
+class PrivacyAutomationBannerCard final : public Ui::RpWidget {
+public:
+	explicit PrivacyAutomationBannerCard(QWidget *parent)
+	: RpWidget(parent) {
+		resize(width(), 68);
+		refresh();
+		rpl::merge(
+			Ayu::PrivacyAutomation::Controller::Instance().changes(),
+			UnifiedSettings::Store::Instance().changes()
+		) | rpl::on_next([=] {
+			refresh();
+		}, lifetime());
+	}
+
+protected:
+	int resizeGetHeight(int) override {
+		return 68;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		p.fillRect(rect(), st::boxBg);
+
+		const auto card = rect().adjusted(16, 4, -16, -4);
+		p.setPen(QPen(QColor(_accent.red(), _accent.green(), _accent.blue(), 90), 1.0));
+		p.setBrush(st::windowBg);
+		p.drawRoundedRect(card, 10, 10);
+
+		// Left vertical semantic bar
+		p.setPen(Qt::NoPen);
+		p.setBrush(_accent);
+		p.drawRoundedRect(QRect(card.left() + 1, card.top() + 8, 3, card.height() - 16), 2, 2);
+
+		const auto left = card.left() + 14;
+		const auto right = card.right() - 12;
+		const auto avail = std::max(0, right - left);
+
+		// Line 1: Live Auto-Blur / Blur status (O(1) cached snapshot, zero mutex in paintEvent!)
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		p.drawText(
+			QRect(left, card.top() + 8, avail, 20),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::semiboldFont->elided(_statusText, avail));
+
+		// Line 2: Global Boss Key status pill
+		p.setFont(st::dialogsDateFont);
+		p.setPen(_hkColor);
+		p.drawText(
+			QRect(left, card.top() + 32, avail, 20),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			st::dialogsDateFont->elided(_hkText, avail));
+	}
+
+private:
+	void refresh() {
+		auto &ctrl = Ayu::PrivacyAutomation::Controller::Instance();
+		const auto snap = ctrl.blurSnapshot();
+		const auto hk = ctrl.hotkeyStatus();
+		const auto paCfg = UnifiedSettings::Store::Instance().privacyAutomation();
+		_statusText = ctrl.liveAutoBlurStatusText();
+
+		_accent = QColor(0x64, 0x74, 0x8B);
+		if (snap.bossKeyBlurLock) {
+			_accent = QColor(0xEF, 0x44, 0x44);
+		} else if (snap.autoBlurScreenShare || snap.autoBlurIdle) {
+			_accent = QColor(0x3B, 0x82, 0xF6);
+		} else if (snap.manualBlur || paCfg.autoBlurOnScreenShare || paCfg.autoBlurOnIdle) {
+			_accent = QColor(0x22, 0xC5, 0x5E);
+		}
+
+		_hkColor = QColor(0x64, 0x74, 0x8B);
+		if (!hk.enabled) {
+			_hkText = Tr(u"Boss Key: Disabled"_q, u"زر الطوارئ: معطّل"_q);
+		} else if (hk.conflict) {
+			_hkColor = QColor(0xEF, 0x44, 0x44);
+			_hkText = Tr(
+				u"⚠ Hotkey Conflict (%1) — Choose another shortcut below"_q,
+				u"⚠ تعارض اختصار (%1) — اختر اختصاراً بديلاً أدناه"_q).arg(hk.shortcut);
+		} else if (hk.registered) {
+			_hkColor = QColor(0x22, 0xC5, 0x5E);
+			_hkText = Tr(
+				u"Global Boss Key Active: %1 ✓"_q,
+				u"زر الطوارئ العالمي نشط: %1 ✓"_q).arg(hk.shortcut);
+		} else {
+			_hkText = Tr(u"Boss Key: %1"_q, u"زر الطوارئ: %1"_q).arg(hk.shortcut);
+		}
+		update();
+	}
+
+	QColor _accent{ 0x64, 0x74, 0x8B };
+	QColor _hkColor{ 0x64, 0x74, 0x8B };
+	QString _statusText;
+	QString _hkText;
+};
+
+void ShowEditWatchedProcessesBox(not_null<Window::SessionController*> controller) {
+	const auto weakCtrl = base::make_weak(controller);
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		box->setTitle(rpl::single(Tr(
+			u"Watched Screen-Share & Recording Apps"_q,
+			u"برامج مشاركة الشاشة والتسجيل المراقَبة"_q)));
+		box->setWidth(st::boxWideWidth);
+
+		const auto v = box->verticalLayout();
+		v->add(
+			object_ptr<Ui::FlatLabel>(
+				v,
+				Tr(
+					u"Comma-separated .exe names monitored in background when Auto-Blur on Screen Share is ON:"_q,
+					u"أسماء ملفات .exe مفصولة بفواصل تُراقب بالخلفية عند تفعيل التعتيم التلقائي أثناء مشاركة الشاشة:"_q),
+				st::boxLabel),
+			QMargins(16, 8, 16, 6));
+
+		const auto curCfg = UnifiedSettings::Store::Instance().privacyAutomation();
+		const auto field = v->add(
+			object_ptr<Ui::InputField>(
+				v,
+				st::defaultInputField,
+				Ui::InputField::Mode::MultiLine,
+				rpl::single(u"obs64.exe, discord.exe, zoom.exe, ..."_q),
+				curCfg.autoBlurWatchProcesses),
+			QMargins(16, 4, 16, 12));
+
+		box->addLeftButton(
+			rpl::single(Tr(u"Reset Defaults"_q, u"استعادة الافتراضي"_q)),
+			[=] {
+				QStringList defs;
+				for (const auto &p : Ayu::PrivacyAutomation::DefaultWatchedScreenShareProcesses()) {
+					defs.append(QString::fromStdString(p));
+				}
+				field->setText(defs.join(u", "_q));
+			});
+
+		box->addButton(
+			rpl::single(Tr(u"Save"_q, u"حفظ"_q)),
+			[=] {
+				auto next = UnifiedSettings::Store::Instance().privacyAutomation();
+				next.autoBlurWatchProcesses = field->getLastText().trimmed();
+				UnifiedSettings::Store::Instance().setPrivacyAutomation(next);
+				if (const auto c = weakCtrl.get()) {
+					c->showToast(Tr(
+						u"Updated Auto-Blur watched apps list"_q,
+						u"تم تحديث قائمة البرامج المراقَبة للتعتيم التلقائي"_q));
+				}
+				box->closeBox();
+			});
+		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+	}));
+}
+
 void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller) {
 	const auto weakCtrl = base::make_weak(controller);
 	const auto activeAccountId = controller->session().userId().bare;
@@ -2719,11 +2874,213 @@ void ShowUnifiedToolsSettingsBox(not_null<Window::SessionController*> controller
 			}
 
 			// =================================================================
-			// TAB 1: PROTECTION (Cold DM Guard & PEER_FLOOD Auto-Freeze)
+			// TAB 1: PROTECTION (Windows Privacy Automation + Cold DM Guard & Auto-Freeze)
 			// =================================================================
 			else if (*activeTab == 1) {
+				const auto paCfg = UnifiedSettings::Store::Instance().privacyAutomation();
 				const auto pCfg = UnifiedSettings::Store::Instance().protectionFor(activeAccountId);
 
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Windows Privacy & Auto-Blur"_q, u"الخصوصية الذكية والتعتيم التلقائي (ويندوز)"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				v->add(object_ptr<PrivacyAutomationBannerCard>(v));
+
+				// Global Blur Notifications toggle (synced across all accounts + Tray + MainMenu)
+				{
+					const auto blurBtn = Settings::AddButtonWithIcon(
+						v,
+						rpl::single(Tr(
+							u"Global Blur Notifications (All Accounts)"_q,
+							u"تضبيب الإشعارات العام (جميع الحسابات)"_q)),
+						st::settingsButton,
+						{ &st::menuIconNotifications });
+					blurBtn->toggleOn(
+						rpl::single(Ayu::PrivacyAutomation::Controller::Instance().blurSnapshot().manualBlur)
+						| rpl::then(
+							Ayu::PrivacyAutomation::Controller::Instance().changes()
+							| rpl::map([] {
+								return Ayu::PrivacyAutomation::Controller::Instance().blurSnapshot().manualBlur;
+							})));
+					blurBtn->toggledChanges(
+					) | rpl::on_next([=](bool on) {
+						if (on != Ayu::PrivacyAutomation::Controller::Instance().blurSnapshot().manualBlur) {
+							Ayu::PrivacyAutomation::Controller::Instance().setManualBlur(on);
+						}
+					}, blurBtn->lifetime());
+				}
+
+				addToggle(
+					Tr(u"Auto-Blur on Screen Share / Recording"_q, u"تعتيم تلقائي عند مشاركة الشاشة أو التسجيل"_q),
+					paCfg.autoBlurOnScreenShare,
+					&st::menuIconStealth,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+						s.autoBlurOnScreenShare = on;
+						UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					});
+
+				Settings::AddButtonWithIcon(
+					v,
+					rpl::single(Tr(
+						u"Watched Screen-Share Apps (OBS, Zoom, Meet...)"_q,
+						u"تخصيص برامج مشاركة الشاشة المراقَبة (OBS, Zoom...)"_q)),
+					st::settingsButton,
+					{ &st::menuIconEdit }
+				)->setClickedCallback([=] {
+					if (const auto c = weakCtrl.get()) {
+						ShowEditWatchedProcessesBox(c);
+					}
+				});
+
+				addToggle(
+					Tr(u"Auto-Blur on User Idle"_q, u"تعتيم تلقائي عند خمول المستخدم عن الجهاز"_q),
+					paCfg.autoBlurOnIdle,
+					&st::menuIconSchedule,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+						s.autoBlurOnIdle = on;
+						UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					});
+
+				const auto idleLbl = std::make_shared<rpl::variable<QString>>(
+					Tr(u"Auto-Blur Idle Threshold: %1m"_q, u"مدة الخمول للتعتيم التلقائي: %1 دقيقة"_q)
+						.arg(paCfg.autoBlurIdleMinutes));
+				Settings::AddButtonWithIcon(
+					v,
+					idleLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSchedule }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+					static constexpr std::array<int, 4> kVals = { 2, 5, 10, 15 };
+					auto next = kVals[0];
+					for (std::size_t i = 0; i < kVals.size(); ++i) {
+						if (s.autoBlurIdleMinutes == kVals[i]) {
+							next = kVals[(i + 1) % kVals.size()];
+							break;
+						}
+					}
+					s.autoBlurIdleMinutes = next;
+					UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					*idleLbl = Tr(
+						u"Auto-Blur Idle Threshold: %1m"_q,
+						u"مدة الخمول للتعتيم التلقائي: %1 دقيقة"_q).arg(next);
+				});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
+				v->add(
+					object_ptr<Ui::FlatLabel>(
+						v,
+						Tr(u"Global Boss Key (Windows Emergency Shortcut)"_q, u"زر الطوارئ العالمي (اختصار ويندوز السريع)"_q),
+						st::defaultSubsectionTitle),
+					QMargins(16, 10, 16, 2));
+
+				addToggle(
+					Tr(u"Enable Global Boss Key"_q, u"تفعيل زر الطوارئ العالمي"_q),
+					paCfg.bossKeyEnabled,
+					&st::menuIconLock,
+					[=](bool on) {
+						auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+						s.bossKeyEnabled = on;
+						UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					});
+
+				const auto formatBossKeyBtnLabel = [] {
+					const auto hk = Ayu::PrivacyAutomation::Controller::Instance().hotkeyStatus();
+					const auto sc = hk.shortcut.isEmpty()
+						? UnifiedSettings::Store::Instance().privacyAutomation().bossKeyShortcut
+						: hk.shortcut;
+					if (hk.enabled && hk.conflict) {
+						return Tr(
+							u"Boss Key Shortcut: %1 (⚠ Conflict)"_q,
+							u"اختصار الطوارئ: %1 (⚠ تعارض)"_q).arg(sc);
+					}
+					if (hk.enabled && hk.registered) {
+						return Tr(
+							u"Boss Key Shortcut: %1 (✓)"_q,
+							u"اختصار الطوارئ: %1 (✓)"_q).arg(sc);
+					}
+					return Tr(
+						u"Boss Key Shortcut: %1"_q,
+						u"اختصار الطوارئ: %1"_q).arg(sc);
+				};
+				const auto hkBtnLbl = std::make_shared<rpl::variable<QString>>(formatBossKeyBtnLabel());
+				const auto hkBtn = Settings::AddButtonWithIcon(
+					v,
+					hkBtnLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconCustomize });
+				Ayu::PrivacyAutomation::Controller::Instance().changes(
+				) | rpl::on_next([hkBtnLbl, formatBossKeyBtnLabel] {
+					*hkBtnLbl = formatBossKeyBtnLabel();
+				}, hkBtn->lifetime());
+				hkBtn->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+					const auto presets = Ayu::PrivacyAutomation::PresetBossKeyShortcuts();
+					auto next = QString::fromStdString(presets.front());
+					for (std::size_t i = 0; i < presets.size(); ++i) {
+						if (s.bossKeyShortcut.compare(
+								QString::fromStdString(presets[i]),
+								Qt::CaseInsensitive) == 0) {
+							next = QString::fromStdString(presets[(i + 1) % presets.size()]);
+							break;
+						}
+					}
+					s.bossKeyShortcut = next;
+					UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					const auto stHk = Ayu::PrivacyAutomation::Controller::Instance().hotkeyStatus();
+					if (const auto c = weakCtrl.get()) {
+						if (stHk.enabled && stHk.conflict) {
+							c->showToast(Tr(
+								u"Shortcut %1 is already in use by another app — click again to try next."_q,
+								u"الاختصار %1 محجوز لتطبيق آخر — انقر مجدداً لتجربة اختصار بديل."_q).arg(next));
+						} else if (stHk.enabled && stHk.registered) {
+							c->showToast(Tr(
+								u"Global Boss Key registered: %1"_q,
+								u"تم تسجيل زر الطوارئ العالمي: %1"_q).arg(stHk.shortcut));
+						}
+					}
+				});
+
+				const auto formatBossModeLabel = [](int mode) {
+					return (mode == 1)
+						? Tr(
+							u"Boss Key Action: Privacy Only (Blur + Ghost)"_q,
+							u"إجراء الطوارئ: خصوصية فقط (تضبيب + شبح)"_q)
+						: Tr(
+							u"Boss Key Action: Privacy + Hide to Tray"_q,
+							u"إجراء الطوارئ: خصوصية + إخفاء لشريط المهام"_q);
+				};
+				const auto modeLbl = std::make_shared<rpl::variable<QString>>(
+					formatBossModeLabel(paCfg.bossKeyActionMode));
+				Settings::AddButtonWithIcon(
+					v,
+					modeLbl->value(),
+					st::settingsButton,
+					{ &st::menuIconSettings }
+				)->setClickedCallback([=] {
+					auto s = UnifiedSettings::Store::Instance().privacyAutomation();
+					s.bossKeyActionMode = (s.bossKeyActionMode == 0) ? 1 : 0;
+					UnifiedSettings::Store::Instance().setPrivacyAutomation(s);
+					*modeLbl = formatBossModeLabel(s.bossKeyActionMode);
+				});
+
+				Settings::AddButtonWithIcon(
+					v,
+					rpl::single(Tr(
+						u"Trigger Boss Key Now (Test)"_q,
+						u"تجربة زر الطوارئ الآن"_q)),
+					st::settingsButton,
+					{ &st::menuIconBlock }
+				)->setClickedCallback([] {
+					Ayu::PrivacyAutomation::Controller::Instance().triggerBossKey();
+				});
+
+				v->add(object_ptr<Ui::BoxContentDivider>(v, 6));
 				v->add(
 					object_ptr<Ui::FlatLabel>(
 						v,

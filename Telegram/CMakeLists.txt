@@ -312,6 +312,7 @@ set(ayugram_files
         ayu/features/intelligence/channel_inspector_core.h
         ayu/features/intelligence/contact_self_name.cpp
         ayu/features/intelligence/contact_self_name.h
+        ayu/features/intelligence/group_bulk_select_core.h
         ayu/features/intelligence/multi_query_search_core.h
         ayu/features/intelligence/online_members_core.h
         ayu/features/intelligence/round_video_detector.cpp
@@ -328,6 +329,16 @@ set(ayugram_files
         ayu/features/unified_hub/unified_hub_manager.h
         ayu/features/unified_hub/unified_hub_preview_core.h
         ayu/features/unified_ui/preserve_scroll_helper.h
+        ayu/features/privacy_automation/auto_blur_guard_core.h
+        ayu/features/privacy_automation/global_boss_key_core.h
+        ayu/features/privacy_automation/privacy_automation_controller.cpp
+        ayu/features/privacy_automation/privacy_automation_controller.h
+        ayu/features/privacy_automation/privacy_blur_state_core.h
+        ayu/features/privacy_automation/tray_tooltip_core.h
+        ayu/features/privacy_automation/win_auto_blur_monitor.cpp
+        ayu/features/privacy_automation/win_auto_blur_monitor.h
+        ayu/features/privacy_automation/win_global_hotkey.cpp
+        ayu/features/privacy_automation/win_global_hotkey.h
         ayu/features/unified_settings/unified_feature_settings.cpp
         ayu/features/unified_settings/unified_feature_settings.h
         ayu/features/unified_settings/unified_i18n.h
