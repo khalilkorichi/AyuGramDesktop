@@ -78,6 +78,7 @@ private:
 	const not_null<Ui::RpWidget*> _parent;
 	Ui::RpWidget _outer;
 	Ui::SideBarButton _menu;
+	object_ptr<Ui::AbstractButton> _unifiedHub;
 	Ui::ScrollArea _scroll;
 	not_null<Ui::VerticalLayout*> _container;
 	Ui::VerticalLayout *_list = nullptr;

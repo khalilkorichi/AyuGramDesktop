@@ -3733,7 +3733,19 @@ void History::applyDialogFields(
 		setUnreadCount(unreadCount);
 		setInboxReadTill(maxInboxRead);
 	}
+	const auto prevOutboxTill = outboxReadTillId();
 	setOutboxReadTill(maxOutboxRead);
+	if (outboxReadTillId() > prevOutboxTill) {
+		if (const auto last = chatListMessage()) {
+			if (last->out() && last->isRegular() && last->id <= maxOutboxRead) {
+				session().changes().messageUpdated(
+					last,
+					Data::MessageUpdate::Flag::DialogRowRepaint);
+			}
+		}
+		updateChatListEntry();
+		session().changes().historyUpdated(this, UpdateFlag::OutboxRead);
+	}
 }
 
 void History::applyDialogTopMessage(MsgId topMessageId) {

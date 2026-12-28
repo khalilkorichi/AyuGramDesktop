@@ -318,6 +318,7 @@ void Manager::attachSessions() {
 		session->changes().messageUpdates(
 			Data::MessageUpdate::Flag::Edited
 				| Data::MessageUpdate::Flag::DialogRowRefresh
+				| Data::MessageUpdate::Flag::DialogRowRepaint
 		) | rpl::on_next([=](const Data::MessageUpdate &upd) {
 			const auto history = upd.item->history();
 			const auto peerId = history->peer->id;

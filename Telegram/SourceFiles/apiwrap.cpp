@@ -120,6 +120,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/account_health/protection_manager.h"
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h"
 #include "ayu/ayu_worker.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "ayu/utils/telegram_helpers.h"
@@ -1549,6 +1550,12 @@ void ApiWrap::markContentsRead(
 		QVector<MTPint>>();
 	markedIds.reserve(items.size());
 	for (const auto &item : items) {
+		if (Ayu::ChatPreviewGhost::Guard::Instance().shouldSuppressReadContents(
+				session().userId().bare,
+				item->history()->peer->id,
+				item->id)) {
+			continue;
+		}
 		const auto passthrough = (item->isUnreadMention()
 				|| item->hasUnreadReaction())
 			&& !item->isUnreadMedia();
@@ -1587,6 +1594,12 @@ void ApiWrap::markContentsRead(
 }
 
 void ApiWrap::markContentsRead(not_null<HistoryItem*> item) {
+	if (Ayu::ChatPreviewGhost::Guard::Instance().shouldSuppressReadContents(
+			session().userId().bare,
+			item->history()->peer->id,
+			item->id)) {
+		return;
+	}
 	const auto passthrough = (item->isUnreadMention()
 			|| item->hasUnreadReaction())
 		&& !item->isUnreadMedia();

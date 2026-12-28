@@ -39,6 +39,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_account.h"
 #include "window/window_controller.h"
 
+// AyuGram includes
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h"
+
 namespace Media {
 namespace Player {
 namespace {
@@ -942,7 +945,14 @@ void Instance::play(
 	}
 	if (document->isVoiceMessage()
 		|| (document->isVideoMessage() && !IsViewOnceRound(audioId))) {
-		document->owner().markMediaRead(document);
+		const auto previewSuppressed = Ayu::ChatPreviewGhost::Guard::Instance()
+			.shouldSuppressReadContents(
+				document->session().userId().bare,
+				audioId.contextId().peer,
+				audioId.contextId().msg);
+		if (!previewSuppressed) {
+			document->owner().markMediaRead(document);
+		}
 	}
 	_playerStartedPlay.fire_copy({audioId.type()});
 }
@@ -1020,6 +1030,12 @@ void Instance::pause(AudioMsgId::Type type) {
 
 void Instance::stop(AudioMsgId::Type type, bool asFinished) {
 	if (const auto data = getData(type)) {
+		if (const auto doc = data->current.audio()) {
+			Ayu::ChatPreviewGhost::Guard::Instance().unregisterPreviewVoicePlay(
+				doc->session().userId().bare,
+				data->current.contextId().peer,
+				data->current.contextId().msg);
+		}
 		if (data->streamed) {
 			clearStreamed(data);
 		}
@@ -1507,7 +1523,21 @@ void Instance::emitUpdate(AudioMsgId::Type type, CheckCallback check) {
 		auto finished = false;
 		_updatedNotifier.fire_copy({state});
 		if (data->isPlaying && state.state == State::StoppedAtEnd) {
-			if (repeat(data) == RepeatMode::One) {
+			const auto finishedDoc = data->current.audio();
+			const auto wasPreviewSuppressed = finishedDoc
+				&& Ayu::ChatPreviewGhost::Guard::Instance().shouldSuppressReadContents(
+					finishedDoc->session().userId().bare,
+					data->current.contextId().peer,
+					data->current.contextId().msg);
+			if (wasPreviewSuppressed) {
+				// Prevent auto-advancing to the next unread voice note after preview closes,
+				// which would leak messages.readMessageContents for the next item.
+				finished = true;
+				Ayu::ChatPreviewGhost::Guard::Instance().unregisterPreviewVoicePlay(
+					finishedDoc->session().userId().bare,
+					data->current.contextId().peer,
+					data->current.contextId().msg);
+			} else if (repeat(data) == RepeatMode::One) {
 				play(data->current);
 			} else if (OptionDisableAutoplayNext.value()) {
 				finished = true;
@@ -1590,7 +1620,14 @@ void Instance::handleStreamingUpdate(
 	}, [&](UpdateVideo) {
 		if (IsViewOnceRound(data->streamed->id)) {
 			const auto document = data->streamed->id.audio();
-			document->owner().markMediaRead(document);
+			const auto previewSuppressed = document
+				&& Ayu::ChatPreviewGhost::Guard::Instance().shouldSuppressReadContents(
+					document->session().userId().bare,
+					data->streamed->id.contextId().peer,
+					data->streamed->id.contextId().msg);
+			if (!previewSuppressed) {
+				document->owner().markMediaRead(document);
+			}
 		}
 		emitUpdate(data->type);
 	}, [&](PreloadedAudio) {

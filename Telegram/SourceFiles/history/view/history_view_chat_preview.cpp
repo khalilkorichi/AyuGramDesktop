@@ -30,6 +30,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_media_types.h"
+#include "media/audio/media_audio.h"
+#include "media/player/media_player_instance.h"
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
+#include <QtGui/QPen>
 #include "info/profile/info_profile_badge.h"
 #include "info/profile/info_profile_cover.h"
 #include "info/profile/info_profile_values.h"
@@ -68,6 +76,7 @@ class Item final
 	, private CornerButtonsDelegate {
 public:
 	Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread);
+	~Item() override;
 
 	[[nodiscard]] bool isEnabled() const override;
 
@@ -85,6 +94,7 @@ private:
 	void setupHistory();
 	void setupAboutView();
 	void updateInnerVisibleArea();
+	void closePreviewGuard(bool clearVoices);
 
 	// ListDelegate delegate.
 	Context listContext() override;
@@ -211,6 +221,10 @@ private:
 	std::unique_ptr<AboutView> _aboutView;
 	std::unique_ptr<CornerButtons> _cornerButtons;
 	rpl::event_stream<ChatPreviewAction> _actions;
+	FullMsgId _pressedPlayItemId;
+	QPoint _pressedPlayPos;
+	int _ghostPillWidth = 0;
+	bool _previewGuardClosed = false;
 
 	QImage _bg;
 
@@ -284,6 +298,26 @@ struct StatusFields {
 	});
 }
 
+[[nodiscard]] DocumentData *FindPlayablePreviewMedia(HistoryItem *item) {
+	if (!item) {
+		return nullptr;
+	}
+	const auto media = item->media();
+	if (!media || media->ttlSeconds() > 0) {
+		return nullptr;
+	}
+	const auto document = media->document();
+	if (!document) {
+		return nullptr;
+	}
+	if (document->isVoiceMessage()
+		|| document->isVideoMessage()
+		|| document->isAudioFile()) {
+		return document;
+	}
+	return nullptr;
+}
+
 Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 : Ui::Menu::ItemBase(parent, st::previewMenu.menu)
 , _session(&thread->session())
@@ -310,6 +344,9 @@ Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 		nullptr,
 		1) {
 	_chatStyle->apply(_theme.get());
+	Ayu::ChatPreviewGhost::Guard::Instance().registerPreviewOpen(
+		_session->userId().bare,
+		_peer->id);
 	setPointerCursor(false);
 	setMinWidth(st::previewMenu.menu.widthMin);
 	resize(minWidth(), contentHeight());
@@ -317,6 +354,24 @@ Item::Item(not_null<Ui::Menu::Menu*> parent, not_null<Data::Thread*> thread)
 	setupMarkRead();
 	setupBackground();
 	setupHistory();
+}
+
+Item::~Item() {
+	closePreviewGuard(false);
+}
+
+void Item::closePreviewGuard(bool clearVoices) {
+	if (!_previewGuardClosed) {
+		_previewGuardClosed = true;
+		Ayu::ChatPreviewGhost::Guard::Instance().registerPreviewClose(
+			_session->userId().bare,
+			_peer->id);
+	}
+	if (clearVoices) {
+		Ayu::ChatPreviewGhost::Guard::Instance().onChatOpened(
+			_session->userId().bare,
+			_peer->id);
+	}
 }
 
 bool Item::isEnabled() const {
@@ -330,6 +385,7 @@ int Item::contentHeight() const {
 void Item::setupTop() {
 	_top->setGeometry(0, 0, width(), st::previewTop.height);
 	_top->setClickedCallback([=] {
+		closePreviewGuard(true);
 		_actions.fire({ .openInfo = true });
 	});
 	const auto weakThread = base::make_weak(_thread);
@@ -339,6 +395,7 @@ void Item::setupTop() {
 	};
 	_top->paintRequest() | rpl::on_next([=](QRect clip) {
 		auto p = Painter(_top.get());
+		auto hq = PainterHighQualityEnabler(p);
 		p.fillRect(clip, st::topBarBg);
 		const auto sendAction = currentSendAction();
 		if (sendAction && !sendAction->actionText().isEmpty()) {
@@ -347,12 +404,43 @@ void Item::setupTop() {
 				p,
 				st.statusPosition.x(),
 				st.statusPosition.y(),
-				_top->width() - st.statusPosition.x() - st.photoPosition.x(),
+				std::max(0, _top->width() - st.statusPosition.x() - st.photoPosition.x() - _ghostPillWidth),
 				_top->width(),
 				st::historyStatusFgTyping,
 				crl::now());
 		}
+
+		// Scoped Ghost Preview reassurance pill (#8B5CF6 alpha 34)
+		const auto pillText = Ayu::UnifiedI18n::Tr(
+			u"👻 Ghost Preview"_q,
+			u"👻 معاينة شبحية"_q);
+		const auto pillFont = st::normalFont;
+		p.setFont(pillFont);
+		const auto textW = pillFont->width(pillText);
+		const auto pillW = std::min(136, textW + 14);
+		const auto pillH = 22;
+		const auto pillRect = QRect(
+			_top->width() - st::previewTop.photoPosition.x() - pillW,
+			(_top->height() - pillH) / 2,
+			pillW,
+			pillH);
+		const auto purple = QColor(0x8B, 0x5C, 0xF6);
+		p.setPen(QPen(QColor(purple.red(), purple.green(), purple.blue(), 92), 1.0));
+		p.setBrush(QColor(purple.red(), purple.green(), purple.blue(), 34));
+		p.drawRoundedRect(pillRect, 8, 8);
+		p.setPen(purple);
+		p.drawText(
+			pillRect,
+			Qt::AlignCenter,
+			pillFont->elided(pillText, std::max(0, pillW - 10)));
 	}, _top->lifetime());
+
+	{
+		const auto pillText = Ayu::UnifiedI18n::Tr(
+			u"👻 Ghost Preview"_q,
+			u"👻 معاينة شبحية"_q);
+		_ghostPillWidth = std::min(136, st::normalFont->width(pillText) + 14) + 8;
+	}
 
 	const auto topic = _thread->asTopic();
 	auto nameValue = (topic
@@ -442,10 +530,13 @@ void Item::setupTop() {
 		rpl::single(rpl::empty) | rpl::then(_badge.updated())
 	) | rpl::on_next([=](int width, const auto &, const auto &) {
 		const auto &st = st::previewTop;
-		name->resizeToNaturalWidth(width
+		name->resizeToNaturalWidth(std::max(0, width
 			- st.namePosition.x()
 			- st.photoPosition.x()
-			- (_badge.widget() ? _badge.widget()->width() : 0));
+			- _ghostPillWidth
+			- (_badge.widget()
+				? (st::normalFont->spacew + _badge.widget()->width())
+				: 0)));
 		if (status) {
 			name->move(st::previewTop.namePosition);
 		} else {
@@ -462,9 +553,10 @@ void Item::setupTop() {
 	_top->geometryValue() | rpl::on_next([=](QRect geometry) {
 		const auto &st = st::previewTop;
 		if (status) {
-			status->resizeToWidth(geometry.width()
+			status->resizeToWidth(std::max(0, geometry.width()
 				- st.statusPosition.x()
-				- st.photoPosition.x());
+				- st.photoPosition.x()
+				- _ghostPillWidth));
 			status->move(st.statusPosition);
 		}
 		shadow->setGeometry(
@@ -506,6 +598,7 @@ void Item::setupMarkRead() {
 			? tr::lng_context_mark_read(tr::now)
 			: tr::lng_context_mark_unread(tr::now));
 		_markRead->setClickedCallback([=] {
+			closePreviewGuard(unread);
 			_actions.fire({ .markRead = unread, .markUnread = !unread });
 		});
 		_markRead->show();
@@ -581,21 +674,95 @@ void Item::setupHistory() {
 	}, lifetime());
 
 	_scroll->events() | rpl::on_next([=](not_null<QEvent*> e) {
-		if (e->type() == QEvent::MouseButtonDblClick) {
-			const auto button = static_cast<QMouseEvent*>(e.get())->button();
-			if (button == Qt::LeftButton) {
+		const auto type = e->type();
+		if (type == QEvent::MouseMove) {
+			const auto me = static_cast<QMouseEvent*>(e.get());
+			const auto relative = Ui::MapFrom(_inner.data(), _scroll.get(), me->pos());
+			const auto view = _inner->lookupItemByY(relative.y());
+			const auto playable = view && (FindPlayablePreviewMedia(view->data()) != nullptr);
+			_scroll->setCursor(playable ? style::cur_pointer : style::cur_default);
+		} else if (type == QEvent::Leave) {
+			_pressedPlayItemId = FullMsgId();
+			_scroll->setCursor(style::cur_default);
+		} else if (type == QEvent::MouseButtonPress) {
+			const auto me = static_cast<QMouseEvent*>(e.get());
+			if (me->button() == Qt::LeftButton) {
+				const auto relative = Ui::MapFrom(_inner.data(), _scroll.get(), me->pos());
+				if (const auto view = _inner->lookupItemByY(relative.y())) {
+					if (FindPlayablePreviewMedia(view->data())) {
+						_pressedPlayItemId = view->data()->fullId();
+						_pressedPlayPos = me->pos();
+						me->accept();
+						return;
+					}
+				}
+				_pressedPlayItemId = FullMsgId();
+			}
+		} else if (type == QEvent::MouseButtonRelease) {
+			const auto me = static_cast<QMouseEvent*>(e.get());
+			if (me->button() == Qt::LeftButton && _pressedPlayItemId) {
+				const auto targetId = base::take(_pressedPlayItemId);
+				if ((me->pos() - _pressedPlayPos).manhattanLength() < 10) {
+					if (const auto item = _session->data().message(targetId)) {
+						if (const auto doc = FindPlayablePreviewMedia(item)) {
+							// Engage Scoped Preview Ghost Guard BEFORE playback starts so
+							// messages.readMessageContents / readHistory never leak, even
+							// when global Ghost Mode is OFF or the preview closes mid-play.
+							Ayu::ChatPreviewGhost::Guard::Instance().registerPreviewVoicePlay(
+								_session->userId().bare,
+								_peer->id,
+								item->id);
+							::Media::Player::instance()->playPause({ doc, item->fullId() });
+							_inner->update();
+							me->accept();
+							return;
+						}
+					}
+				}
+			}
+		} else if (type == QEvent::MouseButtonDblClick) {
+			const auto me = static_cast<QMouseEvent*>(e.get());
+			if (me->button() == Qt::LeftButton) {
 				const auto relative = Ui::MapFrom(
 					_inner.data(),
 					_scroll.get(),
-					static_cast<QMouseEvent*>(e.get())->pos());
+					me->pos());
 				if (const auto view = _inner->lookupItemByY(relative.y())) {
+					// Avoid opening chat when user rapidly toggles play/pause on a voice note.
+					if (FindPlayablePreviewMedia(view->data())) {
+						me->accept();
+						return;
+					}
+					closePreviewGuard(true);
 					_actions.fire(ChatPreviewAction{
 						.openItemId = view->data()->fullId(),
 					});
 				} else {
+					closePreviewGuard(true);
 					_actions.fire(ChatPreviewAction{});
 				}
 			}
+		}
+	}, lifetime());
+
+	// Keep voice playback waveform / play-pause state and ✓✓ receipts live in preview.
+	::Media::Player::instance()->updatedNotifier(
+	) | rpl::on_next([=](const ::Media::Player::TrackState &state) {
+		const auto doc = state.id.audio();
+		if (_inner
+			&& doc
+			&& &doc->session() == _session
+			&& state.id.contextId().peer == _peer->id) {
+			_inner->update();
+		}
+	}, lifetime());
+
+	_session->changes().historyUpdates(
+		_history,
+		Data::HistoryUpdate::Flag::OutboxRead
+	) | rpl::on_next([=] {
+		if (_inner) {
+			_inner->update();
 		}
 	}, lifetime());
 

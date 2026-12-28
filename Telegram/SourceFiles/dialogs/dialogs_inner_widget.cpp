@@ -539,9 +539,17 @@ InnerWidget::InnerWidget(
 	session().changes().historyUpdates(
 		Data::HistoryUpdate::Flag::IsPinned
 		| Data::HistoryUpdate::Flag::ChatOccupied
+		| Data::HistoryUpdate::Flag::OutboxRead
 	) | rpl::on_next([=](const Data::HistoryUpdate &update) {
 		if (update.flags & Data::HistoryUpdate::Flag::IsPinned) {
 			stopReorderPinned();
+		}
+		if (update.flags & Data::HistoryUpdate::Flag::OutboxRead) {
+			invalidateCachedRow(RowsCacheKey(update.history));
+			updateDialogRow(
+				{ update.history, FullMsgId() },
+				QRect(),
+				UpdateRowSection::Default | UpdateRowSection::Filtered);
 		}
 		if (update.flags & Data::HistoryUpdate::Flag::ChatOccupied) {
 			this->update();

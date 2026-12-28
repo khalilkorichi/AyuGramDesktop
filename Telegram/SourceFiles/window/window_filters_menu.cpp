@@ -54,6 +54,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_suite_bento/hamburger_long_press_helper.h"
+#include "lang/lang_numbers_animation.h"
+#include "ui/painter.h"
+#include "ui/unread_badge_paint.h"
+#include "styles/style_dialogs.h"
+#include <QtGui/QPen>
 
 
 namespace Window {
@@ -99,6 +107,109 @@ public:
 	}
 };
 
+class UnifiedHubSideBarButton final : public Ui::AbstractButton {
+public:
+	explicit UnifiedHubSideBarButton(QWidget *parent)
+	: AbstractButton(parent) {
+		resize(st::windowFiltersWidth, 56);
+		setCursor(style::cur_pointer);
+		setToolTip(Ayu::UnifiedI18n::Tr(
+			u"Unified Hub (All Accounts)"_q,
+			u"المركز الموحد (Unified Hub)"_q));
+		setAccessibleName(u"Unified Hub"_q);
+	}
+
+	void setActive(bool active) {
+		if (_active != active) {
+			_active = active;
+			update();
+		}
+	}
+
+	void setUnreadCount(int count) {
+		if (_unreadCount != count) {
+			_unreadCount = count;
+			update();
+		}
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+
+		const auto &btnSt = st::windowFiltersButton;
+		p.fillRect(rect(), _active ? btnSt.textBgActive : btnSt.textBg);
+
+		const auto purple = QColor(0x8B, 0x5C, 0xF6);
+		const auto over = isOver();
+		if (_active || over) {
+			const auto pill = rect().adjusted(6, 3, -6, -3);
+			p.setPen(Qt::NoPen);
+			p.setBrush(_active
+				? QColor(purple.red(), purple.green(), purple.blue(), 36)
+				: QColor(purple.red(), purple.green(), purple.blue(), 20));
+			p.drawRoundedRect(pill, 10, 10);
+		}
+		if (_active) {
+			p.setPen(Qt::NoPen);
+			p.setBrush(purple);
+			p.drawRoundedRect(QRect(0, 12, 3, height() - 24), 1.5, 1.5);
+		}
+
+		// Crisp 4-tile Unified Hub vector icon
+		const auto iconColor = _active
+			? purple
+			: over
+			? btnSt.textFgActive->c
+			: btnSt.textFg->c;
+		const auto cx = width() / 2;
+		const auto ix = cx - 9;
+		const auto iy = 10;
+		p.setPen(Qt::NoPen);
+		p.setBrush(iconColor);
+		p.drawRoundedRect(QRect(ix, iy, 8, 8), 2.2, 2.2);
+		p.drawRoundedRect(QRect(ix + 10, iy, 8, 6), 2.2, 2.2);
+		p.drawRoundedRect(QRect(ix, iy + 10, 8, 6), 2.2, 2.2);
+		p.drawRoundedRect(QRect(ix + 10, iy + 8, 8, 8), 2.2, 2.2);
+
+		// Short "Hub" label underneath
+		p.setFont(btnSt.style.font);
+		p.setPen(_active
+			? purple
+			: over
+			? btnSt.textFgActive->c
+			: btnSt.textFg->c);
+		const auto label = u"Hub"_q;
+		p.drawText(
+			QRect(2, 31, width() - 4, 20),
+			Qt::AlignCenter,
+			btnSt.style.font->elided(label, std::max(0, width() - 6)));
+
+		// Live unread counter badge (respects hideNotificationCounters)
+		if (_unreadCount > 0
+			&& !AyuSettings::getInstance().hideNotificationCounters()) {
+			const auto badgeStr = (_unreadCount > 99)
+				? u"99+"_q
+				: QString::number(_unreadCount);
+			p.setFont(st::dialogsDateFont);
+			const auto bw = std::max(16, st::dialogsDateFont->width(badgeStr) + 8);
+			const auto bh = 16;
+			const auto br = QRect(width() - bw - 6, 4, bw, bh);
+			p.setPen(QPen(btnSt.textBg->c, 1.5));
+			p.setBrush(purple);
+			p.drawRoundedRect(br, bh / 2.0, bh / 2.0);
+			p.setPen(Qt::white);
+			p.drawText(br, Qt::AlignCenter, badgeStr);
+		}
+	}
+
+private:
+	bool _active = false;
+	int _unreadCount = 0;
+
+};
+
 } // namespace
 
 FiltersMenu::FiltersMenu(
@@ -108,6 +219,7 @@ FiltersMenu::FiltersMenu(
 , _parent(parent)
 , _outer(_parent)
 , _menu(&_outer, TextWithEntities(), st::windowFiltersMainMenu)
+, _unifiedHub(object_ptr<UnifiedHubSideBarButton>(&_outer))
 , _scroll(&_outer)
 , _container(
 	_scroll.setOwnedWidget(
@@ -152,11 +264,44 @@ void FiltersMenu::setup() {
 		_outer.setGeometry({ 0, 0, width, height });
 		_menu.resizeToWidth(width);
 		_menu.move(0, 0);
+		const auto isPrimary = _session->window().isPrimary();
+		_unifiedHub->setVisible(isPrimary);
+		const auto hubTop = _menu.height();
+		const auto hubH = isPrimary ? _unifiedHub->height() : 0;
+		if (isPrimary) {
+			_unifiedHub->setGeometry(0, hubTop, width, hubH);
+		}
+		const auto scrollTop = hubTop + hubH;
 		_scroll.setGeometry(
-			{ 0, _menu.height(), width, height - _menu.height() });
+			{ 0, scrollTop, width, std::max(0, height - scrollTop) });
 		_container->resizeToWidth(width);
 		_container->move(0, 0);
 	}, _outer.lifetime());
+
+	{
+		const auto hubBtn = static_cast<UnifiedHubSideBarButton*>(_unifiedHub.data());
+		hubBtn->setClickedCallback([=] {
+			const auto win = &_session->window();
+			const auto next = !win->unifiedHubMode();
+			crl::on_main(win, [win, next] {
+				win->setUnifiedHubMode(next);
+			});
+		});
+		_session->window().unifiedHubModeValue(
+		) | rpl::on_next([=](bool active) {
+			hubBtn->setActive(active);
+			const auto it = _filters.find(_activeFilterId);
+			if (it != end(_filters)) {
+				it->second->setActive(!active);
+			}
+		}, _outer.lifetime());
+		rpl::combine(
+			Ayu::UnifiedHub::Manager::Instance().unreadCountValue(),
+			AyuSettings::getInstance().hideNotificationCountersValue()
+		) | rpl::on_next([=](int count, bool hide) {
+			hubBtn->setUnreadCount(hide ? 0 : count);
+		}, _outer.lifetime());
+	}
 
 	auto premium = Data::AmPremiumValue(&_session->session());
 
@@ -173,6 +318,9 @@ void FiltersMenu::setup() {
 	) | rpl::filter([=](FilterId id) {
 		return (id != _activeFilterId);
 	}) | rpl::on_next([=](FilterId id) {
+		if (_session->window().unifiedHubMode()) {
+			_session->window().setUnifiedHubMode(false);
+		}
 		if (!_list) {
 			_activeFilterId = id;
 			return;
@@ -184,7 +332,7 @@ void FiltersMenu::setup() {
 		_activeFilterId = id;
 		const auto j = _filters.find(_activeFilterId);
 		if (j != end(_filters)) {
-			j->second->setActive(true);
+			j->second->setActive(!_session->window().unifiedHubMode());
 			scrollToButton(j->second);
 		}
 		_reorder->finishReordering();
@@ -193,6 +341,7 @@ void FiltersMenu::setup() {
 	_menu.setClickedCallback([=] {
 		_session->widget()->showMainMenu();
 	});
+	Ayu::UnifiedSuiteBento::AttachHamburgerLongPress(&_menu, _session);
 
 	Core::App().settings().chatFiltersTabsModeValue(
 	) | rpl::skip(1) | rpl::on_next([=] {
@@ -725,7 +874,8 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 			return base::EventFilterResult::Cancel;
 		});
 	}
-	raw->setActive(_session->activeChatsFilterCurrent() == id);
+	raw->setActive((_session->activeChatsFilterCurrent() == id)
+		&& !_session->window().unifiedHubMode());
 	raw->setClickedCallback([=] {
 		if (_reordering) {
 			return;
@@ -735,6 +885,9 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 				&_session->session(),
 				std::nullopt));
 		} else if (id >= 0) {
+			if (_session->window().unifiedHubMode()) {
+				_session->window().setUnifiedHubMode(false);
+			}
 			_session->setActiveChatsFilter(id);
 		} else {
 			openFiltersSettings();

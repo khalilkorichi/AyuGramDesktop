@@ -755,14 +755,13 @@ ChatWidget::ChatWidget(
 
 	if (_sublist) {
 		subscribeToSublist();
-	} else if (!_topic) {
-		_history->session().changes().historyUpdates(
-			_history,
-			Data::HistoryUpdate::Flag::OutboxRead
-		) | rpl::on_next([=] {
-			_inner->update();
-		}, lifetime());
 	}
+	_history->session().changes().historyUpdates(
+		_history,
+		Data::HistoryUpdate::Flag::OutboxRead
+	) | rpl::on_next([=] {
+		_inner->update();
+	}, lifetime());
 
 	session().api().sendActions(
 	) | rpl::filter([=](const Api::SendAction &action) {

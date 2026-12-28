@@ -44,6 +44,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "api/api_feed_events.h"
 #include "ayu/features/activity_log/contacts_activity_tracker.h"
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h"
 #include "ayu/features/intelligence/contact_self_name.h"
 #include "ayu/features/privacy_automation/privacy_automation_controller.h"
 #include "ayu/features/unified_account_switcher/unified_account_switcher.h"
@@ -306,6 +307,7 @@ Application::~Application() {
 
 	_private->proxyRotation = nullptr;
 	Ayu::PrivacyAutomation::Controller::Instance().shutdown();
+	Ayu::ChatPreviewGhost::Guard::Instance().clearAll();
 	Ayu::AccountHealth::SpamBotChecker::Instance().shutdown();
 	Ayu::UnifiedHub::Manager::Instance().shutdown();
 	Ayu::UnifiedAccountSwitcher::Controller::Instance().shutdown();

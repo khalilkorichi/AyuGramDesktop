@@ -114,6 +114,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/unified_hub/unified_hub_manager.h"
+#include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_suite_bento/hamburger_long_press_helper.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "base/platform/base_platform_haptic.h"
 
@@ -276,6 +279,75 @@ QImage CommunityAddChatNarrowButton::prepareRippleMask() const {
 	return Ui::RippleAnimation::RoundRectMask(size(), height() / 2);
 }
 
+class CompactUnifiedHubButton final : public Ui::AbstractButton {
+public:
+	explicit CompactUnifiedHubButton(QWidget *parent)
+	: AbstractButton(parent) {
+		resize(34, 34);
+		setCursor(style::cur_pointer);
+		setToolTip(Ayu::UnifiedI18n::Tr(
+			u"Unified Hub (All Accounts)"_q,
+			u"المركز الموحد (Unified Hub)"_q));
+		setAccessibleName(u"Unified Hub"_q);
+	}
+
+	void setActive(bool active) {
+		if (_active != active) {
+			_active = active;
+			update();
+		}
+	}
+
+	void setUnreadCount(int count) {
+		if (_unreadCount != count) {
+			_unreadCount = count;
+			update();
+		}
+	}
+
+protected:
+	void paintEvent(QPaintEvent *e) override {
+		auto p = Painter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		const auto purple = QColor(0x8B, 0x5C, 0xF6);
+		const auto over = isOver();
+		const auto r = rect().adjusted(2, 2, -2, -2);
+		if (_active || over) {
+			p.setPen(Qt::NoPen);
+			p.setBrush(_active
+				? QColor(purple.red(), purple.green(), purple.blue(), 42)
+				: st::windowBgOver->c);
+			p.drawRoundedRect(r, 9, 9);
+		}
+
+		const auto fg = _active
+			? purple
+			: over
+			? st::windowFg->c
+			: st::windowSubTextFg->c;
+		p.setPen(Qt::NoPen);
+		p.setBrush(fg);
+		const auto ix = (width() - 14) / 2;
+		const auto iy = (height() - 14) / 2;
+		p.drawRoundedRect(QRect(ix, iy, 6, 6), 1.6, 1.6);
+		p.drawRoundedRect(QRect(ix + 8, iy, 6, 5), 1.6, 1.6);
+		p.drawRoundedRect(QRect(ix, iy + 8, 6, 6), 1.6, 1.6);
+		p.drawRoundedRect(QRect(ix + 8, iy + 7, 6, 7), 1.6, 1.6);
+
+		if (_unreadCount > 0
+			&& !AyuSettings::getInstance().hideNotificationCounters()) {
+			p.setPen(QPen(st::windowBg->c, 1.5));
+			p.setBrush(purple);
+			p.drawEllipse(QRect(width() - 11, 3, 8, 8));
+		}
+	}
+
+private:
+	bool _active = false;
+	int _unreadCount = 0;
+
+};
+
 } // namespace
 
 const char kOptionForumHideChatsList[] = "forum-hide-chats-list";
@@ -298,6 +370,7 @@ Widget::Widget(
 		st::dialogsMenuToggle),
 	.under = object_ptr<MenuUnderButton>(_searchControls),
 })
+, _unifiedHubCompact(object_ptr<CompactUnifiedHubButton>(_searchControls))
 , _searchForNarrowLayout(_searchControls, st::dialogsSearchForNarrowFilters)
 , _search(_searchControls, st::dialogsFilter, tr::lng_dlg_filter())
 , _chooseFromUser(
@@ -1605,6 +1678,30 @@ void Widget::setupMainMenuToggle() {
 	_mainMenu.toggle->setClickedCallback([=] { showMainMenu(); });
 	_mainMenu.toggle->setIsMenuButton(true);
 	_mainMenu.toggle->setAccessibleName(tr::lng_main_menu(tr::now));
+	Ayu::UnifiedSuiteBento::AttachHamburgerLongPress(
+		_mainMenu.toggle.data(),
+		controller());
+
+	{
+		const auto hubBtn = static_cast<CompactUnifiedHubButton*>(_unifiedHubCompact.data());
+		hubBtn->setClickedCallback([=] {
+			const auto win = &controller()->window();
+			const auto next = !win->unifiedHubMode();
+			crl::on_main(win, [win, next] {
+				win->setUnifiedHubMode(next);
+			});
+		});
+		controller()->window().unifiedHubModeValue(
+		) | rpl::on_next([=](bool active) {
+			hubBtn->setActive(active);
+		}, lifetime());
+		rpl::combine(
+			Ayu::UnifiedHub::Manager::Instance().unreadCountValue(),
+			AyuSettings::getInstance().hideNotificationCountersValue()
+		) | rpl::on_next([=](int count, bool hide) {
+			hubBtn->setUnreadCount(hide ? 0 : count);
+		}, lifetime());
+	}
 
 	rpl::single(rpl::empty) | rpl::then(
 		controller()->filtersMenuChanged()
@@ -1612,6 +1709,7 @@ void Widget::setupMainMenuToggle() {
 		const auto filtersHidden = !controller()->filtersWidth();
 		_mainMenu.toggle->setVisible(filtersHidden);
 		_mainMenu.under->setVisible(filtersHidden);
+		_unifiedHubCompact->setVisible(filtersHidden);
 		_searchForNarrowLayout->setVisible(!filtersHidden);
 		updateControlsGeometry();
 	}, lifetime());
@@ -4794,9 +4892,14 @@ void Widget::updateControlsGeometry() {
 		? ((smallw - ratiow) / float64(smallw - _narrowWidth))
 		: 0.;
 
+	const auto showCompactHub = !controller()->filtersWidth()
+		&& controller()->window().isPrimary();
+	const auto compactHubExtra = showCompactHub
+		? (_unifiedHubCompact->width() + 2)
+		: 0;
 	auto filterLeft = (controller()->filtersWidth()
 		? st::dialogsFilterSkip
-		: (st::dialogsFilterPadding.x() + _mainMenu.toggle->width()))
+		: (st::dialogsFilterPadding.x() + _mainMenu.toggle->width() + compactHubExtra))
 		+ st::dialogsFilterPadding.x();
 	const auto filterRight = st::dialogsFilterSkip
 		+ st::dialogsFilterPadding.x();
@@ -4828,10 +4931,22 @@ void Widget::updateControlsGeometry() {
 	_mainMenu.under->setGeometry(
 		0,
 		0,
-		filterLeft,
+		mainMenuLeft + _mainMenu.toggle->width() + 2,
 		_mainMenu.toggle->y()
 			+ _mainMenu.toggle->height()
 			+ st::dialogsFilterPadding.y());
+	if (showCompactHub) {
+		const auto hubLeft = mainMenuLeft + _mainMenu.toggle->width() + 2;
+		const auto hubVisible = (narrowRatio < 0.15)
+			&& (hubLeft + _unifiedHubCompact->width() + 4 <= filterLeft);
+		_unifiedHubCompact->setVisible(hubVisible);
+		_unifiedHubCompact->moveToLeft(
+			hubLeft,
+			(filterAreaHeight - _unifiedHubCompact->height()) / 2);
+		_unifiedHubCompact->raise();
+	} else {
+		_unifiedHubCompact->hide();
+	}
 	const auto searchLeft = anim::interpolate(
 		-_searchForNarrowLayout->width(),
 		(_narrowWidth - _searchForNarrowLayout->width()) / 2,

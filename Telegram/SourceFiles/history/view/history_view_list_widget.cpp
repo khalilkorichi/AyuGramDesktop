@@ -771,6 +771,7 @@ ListWidget::ListWidget(
 		_session->changes().historyUpdates(
 			history,
 			Data::HistoryUpdate::Flag::TranslatedTo
+				| Data::HistoryUpdate::Flag::OutboxRead
 		) | rpl::on_next([=] {
 			update();
 		}, lifetime());

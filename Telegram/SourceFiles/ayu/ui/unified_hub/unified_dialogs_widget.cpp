@@ -8,26 +8,34 @@
 
 #include "ayu/ayu_settings.h"
 #include "ayu/features/avatar_recency_ring/avatar_recency_ring.h"
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_core.h"
 #include "ayu/features/unified_account_switcher/unified_account_switcher.h"
 #include "ayu/features/unified_hub/unified_hub_manager.h"
 #include "ayu/features/unified_hub/unified_hub_preview_core.h"
 #include "ayu/features/unified_settings/unified_feature_settings.h"
 #include "ayu/features/unified_settings/unified_i18n.h"
+#include "ayu/features/unified_suite_bento/hamburger_long_press_helper.h"
 #include "ayu/ui/unified_hub/unified_hub_box.h"
+#include "base/timer.h"
 #include "base/unique_qptr.h"
 #include "base/unixtime.h"
 #include "core/application.h"
 #include "data/data_changes.h"
+#include "data/data_histories.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
+#include "dialogs/dialogs_three_state_icon.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/view/history_view_chat_preview.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
+#include "mainwidget.h"
 #include "mainwindow.h"
+#include "menu/menu_mark_as_read.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
@@ -44,6 +52,7 @@
 #include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_dialogs.h"
+#include "styles/style_dialogs_layout.h"
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -87,10 +96,32 @@ constexpr auto kOnlineDebounceInterval = crl::time(250);
 	return dt.toString(u"dd.MM.yy"_q);
 }
 
+enum class RowSendState : uchar {
+	None,
+	Sending,
+	Sent,
+	Read,
+};
+
 struct ResolvedPreview {
 	QString text;
 	TimeId date = 0;
+	RowSendState sendState = RowSendState::None;
 };
+
+[[nodiscard]] RowSendState ComputeRowSendState(
+		History *history,
+		HistoryItem *last) {
+	if (!history || !last || last->isEmpty() || !last->needCheck()) {
+		return RowSendState::None;
+	}
+	if (last->isSending() || last->hasFailed()) {
+		return RowSendState::Sending;
+	}
+	return history->chatListPreviewMessageUnread(last)
+		? RowSendState::Sent
+		: RowSendState::Read;
+}
 
 [[nodiscard]] ResolvedPreview ResolveRowPreview(
 		Manager &manager,
@@ -102,11 +133,13 @@ struct ResolvedPreview {
 	QString historyPreview;
 	TimeId historyDate = 0;
 	MsgId historyMsgId = 0;
+	auto historySendState = RowSendState::None;
 	if (history) {
 		if (const auto last = history->chatListMessage()) {
 			historyPreview = manager.formatItemPreview(last);
 			historyDate = last->date();
 			historyMsgId = last->id;
+			historySendState = ComputeRowSendState(history, last);
 		}
 	}
 	auto instant = manager.instantPreviewFor(activeUid, peerId);
@@ -115,7 +148,7 @@ struct ResolvedPreview {
 	}
 	if (instant) {
 		if (historyMsgId && instant->msgId == historyMsgId && !historyPreview.isEmpty()) {
-			return { historyPreview, historyDate };
+			return { historyPreview, historyDate, historySendState };
 		}
 		if (ShouldPreferInstantPreview(
 				static_cast<int64_t>(instant->date),
@@ -125,10 +158,26 @@ struct ResolvedPreview {
 				IsServerMsgId(instant->msgId),
 				historyMsgId.bare,
 				IsServerMsgId(historyMsgId))) {
-			return { instant->text, instant->date };
+			auto state = historySendState;
+			const auto showOutChecks = instant->isOut
+				&& (!history || (!history->peer->isSelf() && !history->peer->isBroadcast()));
+			if (showOutChecks) {
+				if (!IsServerMsgId(instant->msgId)) {
+					state = RowSendState::Sending;
+				} else if (history) {
+					state = (instant->msgId <= history->outboxReadTillId())
+						? RowSendState::Read
+						: RowSendState::Sent;
+				} else {
+					state = RowSendState::Sent;
+				}
+			} else {
+				state = RowSendState::None;
+			}
+			return { instant->text, instant->date, state };
 		}
 	}
-	return { historyPreview, historyDate };
+	return { historyPreview, historyDate, historySendState };
 }
 
 class CircleActionButton final : public Ui::AbstractButton {
@@ -200,6 +249,9 @@ public:
 		_menu->setClickedCallback([=] {
 			_controller->widget()->showMainMenu();
 		});
+		Ayu::UnifiedSuiteBento::AttachHamburgerLongPress(
+			_menu.data(),
+			_controller);
 		_add->setClickedCallback([=] {
 			ShowUnifiedHubBox(_controller);
 		});
@@ -732,7 +784,18 @@ public:
 	, _emptyResetButton(
 		this,
 		rpl::single(u"Show All Chats"_q),
-		st::defaultActiveButton) {
+		st::defaultActiveButton)
+	, _avatarPreviewTimer([=] {
+		if (_avatarPressPeerId && _avatarPressActiveUid) {
+			_avatarPreviewTriggered = true;
+			openPeerPreview(
+				_avatarPressActiveUid,
+				_avatarPressOriginUid,
+				_avatarPressSwitched,
+				_avatarPressPeerId,
+				_avatarPressGlobalPos);
+		}
+	}) {
 		setMouseTracking(true);
 		_emptyAddButton->setClickedCallback([=] {
 			ShowUnifiedHubBox(_controller);
@@ -754,6 +817,7 @@ public:
 	}
 
 	void rebuild() {
+		clearAvatarPressState();
 		auto &manager = Manager::Instance();
 		const auto &entries = manager.entries();
 		const auto nowSec = base::unixtime::now();
@@ -848,6 +912,7 @@ public:
 			row.preview = preview;
 			row.timeText = FormatShortTime(lastDate);
 			row.unreadCount = unread;
+			row.sendState = resolved.sendState;
 
 			if (const auto it = oldViews.find({ originUid, entry.peerId });
 				it != oldViews.end()) {
@@ -933,7 +998,8 @@ public:
 				|| (row.unreadCount != unread)
 				|| (row.preview != resolved.text)
 				|| (row.timeText != timeText)
-				|| (row.isOnline != isOnline);
+				|| (row.isOnline != isOnline)
+				|| (row.sendState != resolved.sendState);
 			if (!changed) {
 				continue;
 			}
@@ -945,6 +1011,7 @@ public:
 			row.preview = resolved.text;
 			row.timeText = timeText;
 			row.isOnline = isOnline;
+			row.sendState = resolved.sendState;
 			anyChanged = true;
 			touchedIndices.push_back(i);
 		}
@@ -1037,23 +1104,24 @@ public:
 				history = manager.resolveHistory(row.originUserId, row.peerId);
 			}
 			const auto unread = history ? std::max(0, history->unreadCount()) : row.unreadCount;
-			auto changed = (row.isOnline != isOnline || row.unreadCount != unread);
+			const auto resolved = ResolveRowPreview(
+				manager,
+				row.activeUserId,
+				row.originUserId,
+				row.isSwitched,
+				row.peerId,
+				history);
+			auto changed = (row.isOnline != isOnline
+				|| row.unreadCount != unread
+				|| row.sendState != resolved.sendState);
 			row.isOnline = isOnline;
 			row.unreadCount = unread;
-			if (row.lastDate == 0 && history && history->chatListMessage()) {
-				const auto resolved = ResolveRowPreview(
-					manager,
-					row.activeUserId,
-					row.originUserId,
-					row.isSwitched,
-					row.peerId,
-					history);
-				if (resolved.date > 0 || !resolved.text.isEmpty()) {
-					row.lastDate = resolved.date;
-					row.preview = resolved.text;
-					row.timeText = FormatShortTime(resolved.date);
-					changed = true;
-				}
+			row.sendState = resolved.sendState;
+			if (row.lastDate == 0 && (resolved.date > 0 || !resolved.text.isEmpty())) {
+				row.lastDate = resolved.date;
+				row.preview = resolved.text;
+				row.timeText = FormatShortTime(resolved.date);
+				changed = true;
 			}
 			if (changed) {
 				updateRow(i);
@@ -1174,7 +1242,7 @@ protected:
 			const auto contentRight = width() - kRowPaddingX;
 			const auto contentWidth = std::max(0, contentRight - contentLeft);
 
-			// ---- ROW 1: [Pin] Chat Title + [Account Pill] + Timestamp ----
+			// ---- ROW 1: [Pin] Chat Title + [Account Pill] + [✓/✓✓] + Timestamp ----
 			auto rightEdge1 = contentRight;
 			if (!row.timeText.isEmpty()) {
 				p.setFont(st::dialogsDateFont);
@@ -1184,7 +1252,24 @@ protected:
 					QRect(rightEdge1 - timeW, y + 10, timeW, 20),
 					Qt::AlignVCenter | Qt::AlignRight,
 					row.timeText);
-				rightEdge1 -= timeW + 6;
+				rightEdge1 -= timeW + 4;
+			}
+			if (row.sendState != RowSendState::None) {
+				const auto &stateIcon = (row.sendState == RowSendState::Sending)
+					? Dialogs::ThreeStateIcon(st::dialogsSendingIcon, isActive, isHovered)
+					: (row.sendState == RowSendState::Sent)
+					? Dialogs::ThreeStateIcon(st::dialogsSentIcon, isActive, isHovered)
+					: Dialogs::ThreeStateIcon(st::dialogsReceivedIcon, isActive, isHovered);
+				const auto iconW = stateIcon.width();
+				const auto iconH = stateIcon.height();
+				stateIcon.paint(
+					p,
+					rightEdge1 - iconW,
+					y + 10 + (20 - iconH) / 2,
+					width());
+				rightEdge1 -= iconW + 4;
+			} else if (!row.timeText.isEmpty()) {
+				rightEdge1 -= 2;
 			}
 
 			p.setFont(st::dialogsDateFont);
@@ -1289,6 +1374,10 @@ protected:
 	}
 
 	void mouseMoveEvent(QMouseEvent *e) override {
+		if (_avatarPreviewTimer.isActive()
+			&& (e->pos() - _avatarPressPos).manhattanLength() > 8) {
+			clearAvatarPressState();
+		}
 		const auto idx = rowAt(e->pos().y());
 		if (_hovered != idx) {
 			const auto prev = _hovered;
@@ -1300,6 +1389,7 @@ protected:
 	}
 
 	void leaveEventHook(QEvent *e) override {
+		clearAvatarPressState();
 		if (_hovered >= 0) {
 			const auto prev = _hovered;
 			_hovered = -1;
@@ -1316,21 +1406,64 @@ protected:
 		if (idx < 0 || idx >= int(_rows.size())) {
 			return;
 		}
-		if (_onBeforeOpenChat) {
-			_onBeforeOpenChat();
+		const auto &row = _rows[idx];
+		const auto mods = e->modifiers();
+		if (Ayu::ChatPreviewGhost::IsChatPreviewAltClick(
+				true,
+				bool(mods & Qt::AltModifier),
+				bool(mods & Qt::ControlModifier),
+				bool(mods & Qt::ShiftModifier),
+				bool(mods & Qt::MetaModifier))) {
+			clearAvatarPressState();
+			openPeerPreview(
+				row.activeUserId,
+				row.originUserId,
+				row.isSwitched,
+				row.peerId,
+				e->globalPos());
+			return;
 		}
-		const auto prevActive = _activeRowIndex;
-		_activeRowIndex = idx;
-		if (prevActive != _activeRowIndex) {
-			updateRow(prevActive);
-			updateRow(_activeRowIndex);
+		const auto avatarRect = QRect(
+			kRowPaddingX,
+			idx * kRowHeight + (kRowHeight - kPhotoSize) / 2,
+			kPhotoSize,
+			kPhotoSize);
+		if (avatarRect.contains(e->pos())) {
+			_avatarPressActiveUid = row.activeUserId;
+			_avatarPressOriginUid = row.originUserId;
+			_avatarPressSwitched = row.isSwitched;
+			_avatarPressPeerId = row.peerId;
+			_avatarPressPos = e->pos();
+			_avatarPressGlobalPos = e->globalPos();
+			_avatarPreviewTriggered = false;
+			_avatarPreviewTimer.callOnce(450);
+			return;
 		}
-		const auto activeUid = _rows[idx].activeUserId;
-		const auto peerId = _rows[idx].peerId;
-		_controller->window().openUnifiedChat(activeUid, peerId);
+		openRowChat(idx);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *e) override {
+		if (e->button() != Qt::LeftButton) {
+			return;
+		}
+		_avatarPreviewTimer.cancel();
+		const auto activeUid = _avatarPressActiveUid;
+		const auto peerId = _avatarPressPeerId;
+		const auto triggered = _avatarPreviewTriggered;
+		clearAvatarPressState();
+		if (peerId && activeUid && !triggered) {
+			const auto idx = rowAt(e->pos().y());
+			if (idx >= 0
+				&& idx < int(_rows.size())
+				&& _rows[idx].activeUserId == activeUid
+				&& _rows[idx].peerId == peerId) {
+				openRowChat(idx);
+			}
+		}
 	}
 
 	void contextMenuEvent(QContextMenuEvent *e) override {
+		clearAvatarPressState();
 		const auto idx = rowAt(e->pos().y());
 		if (idx < 0 || idx >= int(_rows.size())) {
 			return;
@@ -1343,11 +1476,15 @@ protected:
 		const auto originAccountName = _rows[idx].originAccountName;
 		const auto isPinned = _rows[idx].pinned;
 		const auto sortNewest = Ayu::UnifiedSettings::Store::Instance().isUnifiedHubSortNewestFirstFast();
+		const auto globalPos = e->globalPos();
 
 		_menu = base::make_unique_q<Ui::PopupMenu>(
 			this,
 			st::popupMenuExpandedSeparator);
 		const auto addAction = Ui::Menu::CreateAddActionCallback(_menu.get());
+		addAction(Ayu::UnifiedI18n::Tr(u"Preview Chat (Ghost)"_q, u"معاينة المحادثة (شبحي)"_q), [=] {
+			openPeerPreview(activeUserId, originUserId, isSwitched, peerId, globalPos);
+		}, &st::menuIconInfo);
 		addAction(Ayu::UnifiedI18n::Tr(u"Open Chat"_q, u"فتح المحادثة"_q), [=] {
 			if (_onBeforeOpenChat) {
 				_onBeforeOpenChat();
@@ -1471,6 +1608,7 @@ private:
 		QString preview;
 		QString timeText;
 		int unreadCount = 0;
+		RowSendState sendState = RowSendState::None;
 		mutable Ui::PeerUserpicView userpic;
 	};
 
@@ -1534,12 +1672,114 @@ private:
 		}
 	}
 
+	void clearAvatarPressState() {
+		_avatarPreviewTimer.cancel();
+		_avatarPressActiveUid = 0;
+		_avatarPressOriginUid = 0;
+		_avatarPressSwitched = false;
+		_avatarPressPeerId = PeerId(0);
+		_avatarPreviewTriggered = false;
+	}
+
+	void openRowChat(int idx) {
+		if (idx < 0 || idx >= int(_rows.size())) {
+			return;
+		}
+		if (_onBeforeOpenChat) {
+			_onBeforeOpenChat();
+		}
+		const auto prevActive = _activeRowIndex;
+		_activeRowIndex = idx;
+		if (prevActive != _activeRowIndex) {
+			updateRow(prevActive);
+			updateRow(_activeRowIndex);
+		}
+		const auto activeUid = _rows[idx].activeUserId;
+		const auto peerId = _rows[idx].peerId;
+		_controller->window().openUnifiedChat(activeUid, peerId);
+	}
+
+	void openPeerPreview(
+			ID activeUid,
+			ID originUid,
+			bool isSwitched,
+			PeerId peerId,
+			QPoint globalPos) {
+		if (!peerId || !activeUid) {
+			return;
+		}
+		auto &manager = Manager::Instance();
+		auto history = manager.resolveHistory(activeUid, peerId);
+		auto previewUid = activeUid;
+		if (!history && isSwitched) {
+			history = manager.resolveHistory(originUid, peerId);
+			previewUid = originUid;
+		}
+		if (!history) {
+			return;
+		}
+
+		_previewMenu = nullptr;
+		auto preview = HistoryView::MakeChatPreview(_controller->content(), history);
+		if (!preview.menu) {
+			return;
+		}
+		_previewMenu = std::move(preview.menu);
+		const auto weakSelf = QPointer<ListWidget>(this);
+		const auto weakMenu = base::make_weak(_previewMenu.get());
+		const auto weakThread = base::make_weak(history->asThread());
+		const auto weakController = base::make_weak(_controller);
+		std::move(
+			preview.actions
+		) | rpl::on_next([=](HistoryView::ChatPreviewAction action) {
+			if (const auto controller = weakController.get()) {
+				if (const auto thread = weakThread.get()) {
+					const auto sameAccount = (static_cast<ID>(controller->session().userId().bare) == previewUid);
+					if (action.cancel) {
+					} else if (action.markRead) {
+						MarkAsReadMenu::MarkAsReadThread(thread);
+					} else if (action.markUnread) {
+						if (const auto h = thread->asHistory()) {
+							h->owner().histories().changeDialogUnreadMark(h, true);
+						}
+					} else if (sameAccount) {
+						if (action.openInfo) {
+							controller->showPeerInfo(thread);
+						} else if (const auto item = thread->owner().message(action.openItemId)) {
+							controller->showMessage(item);
+						} else {
+							controller->showThread(thread);
+						}
+					} else {
+						if (weakSelf && weakSelf->_onBeforeOpenChat) {
+							weakSelf->_onBeforeOpenChat();
+						}
+						controller->window().openUnifiedChat(previewUid, peerId);
+					}
+				}
+			}
+			if (const auto strong = weakMenu.get()) {
+				strong->hideMenu();
+			}
+		}, _previewMenu->lifetime());
+		_previewMenu->popup(globalPos);
+	}
+
 	const not_null<Window::SessionController*> _controller;
 	Fn<void()> _onBeforeOpenChat;
 	Fn<void()> _onResetFilter;
 	object_ptr<Ui::RoundButton> _emptyAddButton;
 	object_ptr<Ui::RoundButton> _emptyResetButton;
 	base::unique_qptr<Ui::PopupMenu> _menu;
+	base::unique_qptr<Ui::PopupMenu> _previewMenu;
+	base::Timer _avatarPreviewTimer;
+	ID _avatarPressActiveUid = 0;
+	ID _avatarPressOriginUid = 0;
+	bool _avatarPressSwitched = false;
+	PeerId _avatarPressPeerId = PeerId(0);
+	QPoint _avatarPressPos;
+	QPoint _avatarPressGlobalPos;
+	bool _avatarPreviewTriggered = false;
 	std::vector<Row> _rows;
 	ID _filterUserId = 0;
 	QString _filterCategory;

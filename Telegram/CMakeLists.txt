@@ -329,6 +329,15 @@ set(ayugram_files
         ayu/features/unified_hub/unified_hub_manager.h
         ayu/features/unified_hub/unified_hub_preview_core.h
         ayu/features/unified_ui/preserve_scroll_helper.h
+        ayu/features/unified_suite_bento/hamburger_long_press_core.h
+        ayu/features/unified_suite_bento/hamburger_long_press_helper.cpp
+        ayu/features/unified_suite_bento/hamburger_long_press_helper.h
+        ayu/features/unified_suite_bento/unified_suite_bento_box.cpp
+        ayu/features/unified_suite_bento/unified_suite_bento_box.h
+        ayu/features/unified_suite_bento/unified_suite_bento_core.h
+        ayu/features/chat_preview_ghost/preview_ghost_voice_core.h
+        ayu/features/chat_preview_ghost/preview_ghost_voice_guard.cpp
+        ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h
         ayu/features/privacy_automation/auto_blur_guard_core.h
         ayu/features/privacy_automation/global_boss_key_core.h
         ayu/features/privacy_automation/privacy_automation_controller.cpp

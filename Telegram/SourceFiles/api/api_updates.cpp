@@ -1488,10 +1488,12 @@ void Updates::applyUpdateNoPtsCheck(const MTPUpdate &update) {
 		const auto &d = update.c_updateReadHistoryOutbox();
 		const auto peer = peerFromMTP(d.vpeer());
 		if (const auto history = _session->data().historyLoaded(peer)) {
-			history->outboxRead(d.vmax_id().v);
-			if (!requestingDifference()) {
-				if (const auto user = history->peer->asUser()) {
-					user->madeAction(base::unixtime::now());
+			if (d.vmax_id().v > history->outboxReadTillId()) {
+				history->outboxRead(d.vmax_id().v);
+				if (!requestingDifference()) {
+					if (const auto user = history->peer->asUser()) {
+						user->madeAction(base::unixtime::now());
+					}
 				}
 			}
 		}
@@ -1970,6 +1972,19 @@ void Updates::feedUpdate(const MTPUpdate &update) {
 
 	case mtpc_updateReadHistoryOutbox: {
 		const auto &d = update.c_updateReadHistoryOutbox();
+		// Outbox read receipts are strictly monotonic & idempotent: apply immediately
+		// so pts<=good or transient pts gaps never drop or stall ✓ -> ✓✓ updates.
+		const auto peer = peerFromMTP(d.vpeer());
+		if (const auto history = _session->data().historyLoaded(peer)) {
+			if (d.vmax_id().v > history->outboxReadTillId()) {
+				history->outboxRead(d.vmax_id().v);
+				if (!requestingDifference()) {
+					if (const auto user = history->peer->asUser()) {
+						user->madeAction(base::unixtime::now());
+					}
+				}
+			}
+		}
 		updateAndApply(d.vpts().v, d.vpts_count().v, update);
 	} break;
 

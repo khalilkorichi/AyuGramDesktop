@@ -26,6 +26,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/features/chat_preview_ghost/preview_ghost_voice_guard.h"
 
 
 namespace Data {
@@ -977,6 +978,11 @@ void RepliesList::sendReadTillRequest() {
 
 	const auto &ghost = AyuSettings::ghost(&_history->session());
 	if (!ghost.sendReadMessages()) {
+		return;
+	}
+	if (Ayu::ChatPreviewGhost::Guard::Instance().shouldSuppressReadHistory(
+			_history->session().userId().bare,
+			_history->peer->id)) {
 		return;
 	}
 
